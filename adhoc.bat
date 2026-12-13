@@ -1,16 +1,14 @@
 @echo off
-REM change CHCP to UTF-8
-REM CHCP 65001
-
-set CD="%~dp0"
+setlocal
 cd %~dp0
 
 set /p langliveid="Enter Lang Live ID: "
+if "%langliveid%"=="" goto end
 
-tasklist /V /fi "imagename eq python.exe" /fo csv 2>NUL | find /i "TTP %langliveid%" > NUL
-if "%ERRORLEVEL%"=="0" GOTO end
+set /p recmode="Mode [live/audio, default live]: "
+if "%recmode%"=="" set recmode=live
 
-echo start ttp_recorder.py %langliveid%
-cmd.exe /c start "%langliveid%" python ttp_recorder.py %langliveid%
+call record.bat %langliveid% %recmode%
 
 :end
+endlocal

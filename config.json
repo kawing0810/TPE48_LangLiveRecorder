@@ -1,16 +1,36 @@
 {
   "recorder": {
-    "stall_seconds": 20,
+    "stall_seconds": 15,
     "max_stall_restarts": 20,
-    "stall_check_after_seconds": 30,
+    "stall_check_after_seconds": 5,
     "min_segment_seconds": 120,
     "fast_retry_limit": 3,
     "fast_retry_delay_seconds": 2,
     "backoff_base_seconds": 5,
-    "backoff_max_seconds": 60
+    "backoff_max_seconds": 60,
+    "output_mode": "remux",
+    "max_av_duration_gap_seconds": 30,
+    "av_check_interval_seconds": 3,
+    "audio_only_probe_fail_count": 1,
+    "ffmpeg_loglevel": "error",
+    "ffmpeg_reconnect": false,
+    "use_dns_fallback_proxy": false,
+    "output_dir": "",
+    "fallback_output_dir": "G:\\LangLiveRecorder_Alpha5",
+    "disk_min_free_mb": 2048,
+    "disk_check_interval_seconds": 15,
+    "bypass_engine": "loopback",
+    "bypass_audio_device": "",
+    "audio_record_engine": "bypass"
   },
   "alpha5_gate": {
     "days": 3,
+    "min_records": 30,
+    "min_success_rate": 0.9,
+    "max_avg_restarts": 1.2,
+    "max_short_ratio": 0.35
+  },
+  "monthly_quality": {
     "min_records": 30,
     "min_success_rate": 0.9,
     "max_avg_restarts": 1.2,

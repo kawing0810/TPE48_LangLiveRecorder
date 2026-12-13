@@ -41,7 +41,43 @@ def parse_iso(value):
         return None
 
 
-def evaluate(records, days, min_records, min_success_rate, max_avg_restarts):
+def infer_mode(record):
+    mode = str(record.get("mode") or "").strip().lower()
+    if mode in ("live", "audio"):
+        return mode
+    kind = str(record.get("kind") or "").strip().upper()
+    if kind == "A":
+        return "audio"
+    if kind == "Y":
+        return "live"
+    output_file = str(record.get("output_file") or "")
+    base = os.path.basename(output_file)
+    # Heuristic: {id}A_... or {id}Y_...
+    if "A_" in base:
+        return "audio"
+    if "Y_" in base:
+        return "live"
+    return ""
+
+
+def filter_records_by_mode(records, mode_filter):
+    mode_filter = str(mode_filter or "all").strip().lower()
+    if mode_filter in ("", "all"):
+        return list(records)
+    if mode_filter not in ("live", "audio"):
+        return list(records)
+    out = []
+    for r in records:
+        inferred = infer_mode(r)
+        if inferred == mode_filter:
+            out.append(r)
+        elif not inferred and mode_filter == "live":
+            # Legacy rows without mode: count toward live bucket.
+            out.append(r)
+    return out
+
+
+def evaluate(records, days, min_records, min_success_rate, max_avg_restarts, mode_filter="all"):
     now = datetime.now()
     begin = now - timedelta(days=days)
 
@@ -53,8 +89,12 @@ def evaluate(records, days, min_records, min_success_rate, max_avg_restarts):
         if dt >= begin:
             scoped.append(r)
 
+    scoped = filter_records_by_mode(scoped, mode_filter)
+
     total = len(scoped)
-    success_count = len([r for r in scoped if r.get("success") is True])
+    from recorder_core import is_success_record
+
+    success_count = len([r for r in scoped if is_success_record(r)])
     success_rate = (success_count / total) if total > 0 else 0.0
     avg_restarts = (sum(int(r.get("restart_count", 0)) for r in scoped) / total) if total > 0 else 0.0
     short_segments = len([r for r in scoped if int(r.get("elapsed_seconds", 0)) < 120])
@@ -70,6 +110,7 @@ def evaluate(records, days, min_records, min_success_rate, max_avg_restarts):
     is_pass = pass_total and pass_success and pass_restart and pass_short
     return {
         "days": days,
+        "mode_filter": mode_filter,
         "total": total,
         "success_count": success_count,
         "success_rate": success_rate,
@@ -85,25 +126,9 @@ def evaluate(records, days, min_records, min_success_rate, max_avg_restarts):
     }
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Alpha 5 gate validator")
-    gate_cfg = load_gate_config()
-    parser.add_argument("--days", type=int, default=int(gate_cfg.get("days", 3)), help="lookback days")
-    parser.add_argument("--min-records", type=int, default=int(gate_cfg.get("min_records", 30)), help="minimum records in window")
-    parser.add_argument("--min-success-rate", type=float, default=float(gate_cfg.get("min_success_rate", 0.90)), help="minimum success rate")
-    parser.add_argument("--max-avg-restarts", type=float, default=float(gate_cfg.get("max_avg_restarts", 1.20)), help="maximum average restart count")
-    args = parser.parse_args()
-
-    records = load_history()
-    result = evaluate(
-        records=records,
-        days=args.days,
-        min_records=args.min_records,
-        min_success_rate=args.min_success_rate,
-        max_avg_restarts=args.max_avg_restarts,
-    )
-
-    print("=== Alpha 5 Gate Report ===")
+def print_result(title, result):
+    print("=== {0} ===".format(title))
+    print("Mode filter: {0}".format(result.get("mode_filter", "all")))
     print("Window: last {0} day(s)".format(result["days"]))
     print("Records: {0}".format(result["total"]))
     print("Success rate: {0:.2%}".format(result["success_rate"]))
@@ -113,10 +138,73 @@ def main():
     print("Records >= threshold: {0}".format("PASS" if result["pass_total"] else "FAIL"))
     print("Success rate >= threshold: {0}".format("PASS" if result["pass_success"] else "FAIL"))
     print("Avg restarts <= threshold: {0}".format("PASS" if result["pass_restart"] else "FAIL"))
-    print("Short segment ratio <= {0:.0%}: {1}".format(result["max_short_ratio"], "PASS" if result["pass_short"] else "FAIL"))
+    print(
+        "Short segment ratio <= {0:.0%}: {1}".format(
+            result["max_short_ratio"], "PASS" if result["pass_short"] else "FAIL"
+        )
+    )
     print("=== Gate Result: {0} ===".format("PASS" if result["is_pass"] else "FAIL"))
 
-    # Exit code for CI usage
+
+def main():
+    parser = argparse.ArgumentParser(description="Alpha 5 gate validator")
+    gate_cfg = load_gate_config()
+    parser.add_argument("--days", type=int, default=int(gate_cfg.get("days", 3)), help="lookback days")
+    parser.add_argument("--min-records", type=int, default=int(gate_cfg.get("min_records", 30)), help="minimum records in window")
+    parser.add_argument("--min-success-rate", type=float, default=float(gate_cfg.get("min_success_rate", 0.90)), help="minimum success rate")
+    parser.add_argument("--max-avg-restarts", type=float, default=float(gate_cfg.get("max_avg_restarts", 1.20)), help="maximum average restart count")
+    parser.add_argument(
+        "--mode",
+        type=str,
+        default="all",
+        help="all | live | audio | split (print live+audio separately; exit uses all)",
+    )
+    args = parser.parse_args()
+
+    records = load_history()
+    mode_arg = str(args.mode or "all").strip().lower()
+
+    if mode_arg == "split":
+        live_result = evaluate(
+            records=records,
+            days=args.days,
+            min_records=args.min_records,
+            min_success_rate=args.min_success_rate,
+            max_avg_restarts=args.max_avg_restarts,
+            mode_filter="live",
+        )
+        audio_result = evaluate(
+            records=records,
+            days=args.days,
+            min_records=args.min_records,
+            min_success_rate=args.min_success_rate,
+            max_avg_restarts=args.max_avg_restarts,
+            mode_filter="audio",
+        )
+        all_result = evaluate(
+            records=records,
+            days=args.days,
+            min_records=args.min_records,
+            min_success_rate=args.min_success_rate,
+            max_avg_restarts=args.max_avg_restarts,
+            mode_filter="all",
+        )
+        print_result("Alpha 5 Gate Report (live / Y)", live_result)
+        print()
+        print_result("Alpha 5 Gate Report (audio / A)", audio_result)
+        print()
+        print_result("Alpha 5 Gate Report (all)", all_result)
+        raise SystemExit(0 if all_result["is_pass"] else 1)
+
+    result = evaluate(
+        records=records,
+        days=args.days,
+        min_records=args.min_records,
+        min_success_rate=args.min_success_rate,
+        max_avg_restarts=args.max_avg_restarts,
+        mode_filter=mode_arg if mode_arg in ("live", "audio") else "all",
+    )
+    print_result("Alpha 5 Gate Report", result)
     raise SystemExit(0 if result["is_pass"] else 1)
 
 

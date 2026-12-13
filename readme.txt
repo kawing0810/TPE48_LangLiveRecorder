@@ -1,13 +1,18 @@
 TPE48 LangLiveRecorder
 ======================================
 
-本文件最後更新：2026-10-07
+本文件最後更新：2026-12-13
 
-版本：5.2.2-alpha（主控制面改 Tk；設定 L1–L3；監控追平 5.2.1）
-資料夾：E:\LangLiveRecorder_Alpha5
+版本：6.0.0-alpha（PySide6 主控台；P1 快速下播；P2 A/V 1.0s 連續保護＋有畫無聲；FFmpeg 更新＋手動封包清洗）
+資料夾：E:\LangLiveRecorder_Alpha6
 
-本版與正在使用的 LangLiveRecorder_Alpha4 / LangAudioRecorder_v1 分開，
+本版與正在使用的 LangLiveRecorder_Alpha5 / Alpha4 分開，
 請勿同時對同一房號開兩套錄影器以免搶流。
+
+詳細說明請見 Markdown 文件：
+- README.md
+- docs/architecture.md（系統架構與強制分段設計）
+- docs/operations_runbook.md（值班操作與故障排除手冊）
 
 產品方向：
 - 對標體驗：配信確認君（監控名單、開播狀態、自動／手動錄、錄中與歷史）
@@ -234,8 +239,15 @@ docs/release_train.md
 
 
 --------------------------------------
-近期版本重點（5.2.2-alpha）
+近期版本重點（6.0.0-alpha）
 --------------------------------------
+- 主控制面升級為 PySide6（pyside_dashboard.py）；run.bat 改開 A6-GUI＋checker
+- P1 快速下播判定：斷流優先查 API、輕量 HTTP/m3u8 預檢、-rw_timeout 10s、自動清理 0 bytes 空檔
+- P2 A/V 保護強化：max_av_duration_gap_seconds 支援 0.5s 小數（預設 1.0s 連續 2 次）、新增有畫無聲偵測
+- 新增 ffmpeg_updater.py（無錄影時安全更新與回滾）與 packet_sanitizer.py（手動封包健檢與清洗）
+- recorder_core.py 加入 atomic_write_json 與 log 自動清理（cleanup_old_logs）
+
+上一版（5.2.2-alpha）重點：
 - 主控制面改 Tk；run.bat 開 A5-TK＋checker
 - Tk 設定 L1／L2／L3；監控追平 5.2.1（過濾／碟／建議）
 - Web dashboard 降為選用並凍結新 UX

@@ -19,8 +19,14 @@ recording_history.json
 # Generated assets and logs
 avatar_cache/
 liveimg/
+log/
 ffmpeg-*.log
 ffmpeg.exe
+ffprobe.exe
+ffmpeg_backup/
+test_sync_sample/
+*.wav
+*.m4a
 
 # OS/editor noise
 Thumbs.db

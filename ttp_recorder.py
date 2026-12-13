@@ -20,10 +20,13 @@ from urllib.parse import urlparse
 
 from ttp_langLiveRecorder import ttpLangLiveRecorder
 from recorder_core import (
+    atomic_write_json,
     build_ffmpeg_record_cmd,
     build_source_ladder,
     check_av_duration_gap_values,
     classify_failure_reason,
+    cleanup_empty_file,
+    cleanup_old_logs,
     disk_free_bytes,
     disk_has_min_free,
     get_retry_delay_seconds,
@@ -33,11 +36,13 @@ from recorder_core import (
     looks_like_disk_full_error,
     looks_like_source_open_error,
     next_audio_only_probe_streak,
+    next_video_only_probe_streak,
     next_source_on_open_fail,
     normalize_recorder_config,
     pick_output_root,
     probe_av_durations,
     probe_av_durations_ffprobe,
+    probe_stream_url_alive,
     resolve_ffprobe_bin,
     resolve_output_roots,
 )
@@ -125,8 +130,10 @@ def applyRecorderConfig():
     global BACKOFF_MAX_SECONDS
     global OUTPUT_MODE
     global MAX_AV_DURATION_GAP_SECONDS
+    global AV_GAP_CONSECUTIVE_COUNT
     global AV_CHECK_INTERVAL_SECONDS
     global AUDIO_ONLY_PROBE_FAIL_COUNT
+    global VIDEO_ONLY_PROBE_FAIL_COUNT
     global FFMPEG_LOGLEVEL
     global FFMPEG_RECONNECT
     global USE_DNS_FALLBACK_PROXY
@@ -150,8 +157,10 @@ def applyRecorderConfig():
     BACKOFF_MAX_SECONDS = cfg["backoff_max_seconds"]
     OUTPUT_MODE = cfg["output_mode"]
     MAX_AV_DURATION_GAP_SECONDS = cfg["max_av_duration_gap_seconds"]
+    AV_GAP_CONSECUTIVE_COUNT = cfg["av_gap_consecutive_count"]
     AV_CHECK_INTERVAL_SECONDS = cfg["av_check_interval_seconds"]
     AUDIO_ONLY_PROBE_FAIL_COUNT = cfg["audio_only_probe_fail_count"]
+    VIDEO_ONLY_PROBE_FAIL_COUNT = cfg["video_only_probe_fail_count"]
     FFMPEG_LOGLEVEL = cfg["ffmpeg_loglevel"]
     FFMPEG_RECONNECT = cfg["ffmpeg_reconnect"]
     # Force-off: config flag is ignored so main path stays direct-connect only.
@@ -244,6 +253,8 @@ def doLiveRecording(live_url, output_file):
         ffprobe_bin = resolve_ffprobe_bin(current_path)
         warned_no_ffprobe = False
         audio_only_probe_streak = 0
+        video_only_probe_streak = 0
+        av_gap_streak = 0
         while process.poll() is None:
             time.sleep(1)
             size_now = os.path.getsize(output_file) if os.path.exists(output_file) else 0
@@ -312,6 +323,12 @@ def doLiveRecording(live_url, output_file):
                         audio_duration,
                         probe_error,
                     )
+                    video_only_probe_streak = next_video_only_probe_streak(
+                        video_only_probe_streak,
+                        video_duration,
+                        audio_duration,
+                        probe_error,
+                    )
                 if (
                     RECORD_MODE != "audio"
                     and ffprobe_bin
@@ -328,11 +345,15 @@ def doLiveRecording(live_url, output_file):
                     except subprocess.TimeoutExpired:
                         process.kill()
                     break
-                if RECORD_MODE != "audio" and video_duration is not None and audio_duration is not None and not ok_gap:
+                if (
+                    RECORD_MODE != "audio"
+                    and ffprobe_bin
+                    and video_only_probe_streak >= VIDEO_ONLY_PROBE_FAIL_COUNT
+                ):
                     av_gap_abort = True
                     print(
-                        "** AV duration gap %.1fs exceeds %ss, stopping segment..."
-                        % (gap, MAX_AV_DURATION_GAP_SECONDS)
+                        "** video-only probe %sx (no audio stream), stopping segment..."
+                        % video_only_probe_streak
                     )
                     process.terminate()
                     try:
@@ -340,6 +361,22 @@ def doLiveRecording(live_url, output_file):
                     except subprocess.TimeoutExpired:
                         process.kill()
                     break
+                if RECORD_MODE != "audio" and video_duration is not None and audio_duration is not None and not ok_gap:
+                    av_gap_streak += 1
+                    if av_gap_streak >= AV_GAP_CONSECUTIVE_COUNT:
+                        av_gap_abort = True
+                        print(
+                            "** AV duration gap %.2fs exceeds %ss (%sx), stopping segment..."
+                            % (gap, MAX_AV_DURATION_GAP_SECONDS, av_gap_streak)
+                        )
+                        process.terminate()
+                        try:
+                            process.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                        break
+                else:
+                    av_gap_streak = 0
 
             if size_now > last_size:
                 last_size = size_now
@@ -657,8 +694,7 @@ def loadJsonFile(filename, default_value):
 
 def saveJsonFile(filename, data):
     try:
-        with open(filename, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        atomic_write_json(filename, data, indent=2)
     except Exception as e:
         print("** failed to save json file", filename, e)
 
@@ -833,6 +869,10 @@ try:
                 final_success = True
                 break
 
+            # Remove 0-byte empty segment files left by failed/aborted attempts.
+            if cleanup_empty_file(current_output_file):
+                print("** removed 0-byte empty segment:", current_output_file)
+
             if disk_full_abort:
                 verify_reason = "磁碟空間不足，嘗試換碟續錄"
                 last_failure_category = "disk_full"
@@ -903,28 +943,37 @@ try:
 
             print("** restart attempt #%s" % restart_count)
             retry_delay = FAST_RETRY_DELAY_SECONDS
+            # P1 optimization: always check API live_status immediately before trying fallback ladder.
+            live_url_retry, session_id_retry, nickname_retry, avatar_retry, liveimg_retry, flv_retry = (
+                refresh_source_info()
+            )
+            if live_url_retry == False or live_url_retry == "":
+                verify_reason = "重啟時直播已結束"
+                last_failure_category = "live_ended"
+                break
+            flv_url = flv_retry or flv_url
+            current_nickname = nickname_retry or current_nickname
+            current_avatar_url = avatar_retry
+            current_liveimg_url = liveimg_retry
+
             if open_failed:
-                next_kind, next_url = next_source_on_open_fail(live_url, source_ladder)
-                if next_url:
-                    print("** fallback %s -> %s %s" % (source_kind, next_kind, next_url))
-                    live_url = next_url
-                else:
-                    open_fail_exhausted_rounds += 1
-                    retry_delay = get_retry_delay_seconds(
-                        restart_count,
-                        FAST_RETRY_LIMIT,
-                        FAST_RETRY_DELAY_SECONDS,
-                        BACKOFF_BASE_SECONDS,
-                        BACKOFF_MAX_SECONDS,
-                    )
-                    live_url_retry, session_id_retry, nickname_retry, avatar_retry, liveimg_retry, flv_retry = (
-                        refresh_source_info()
-                    )
-                    if live_url_retry == False or live_url_retry == "":
-                        verify_reason = "重啟時直播已結束"
-                        last_failure_category = "live_ended"
+                # Try fallback URLs in ladder using lightweight HTTP/m3u8 pre-flight probe first.
+                found_alive = False
+                cand_url = live_url
+                while True:
+                    next_kind, next_url = next_source_on_open_fail(cand_url, source_ladder)
+                    if not next_url:
                         break
-                    # Dead CDN while API still "live" (common on audio HLS EOF).
+                    alive, probe_msg = probe_stream_url_alive(next_url, timeout=3.0)
+                    print("** preflight %s (%s): %s" % (next_kind, probe_msg, next_url))
+                    if alive:
+                        live_url = next_url
+                        found_alive = True
+                        break
+                    cand_url = next_url
+
+                if not found_alive:
+                    open_fail_exhausted_rounds += 1
                     if open_fail_exhausted_rounds >= MAX_OPEN_FAIL_EXHAUSTED_ROUNDS:
                         print(
                             "** open fail exhausted %s rounds, stop (treat as live ended)"
@@ -933,19 +982,21 @@ try:
                         verify_reason = "來源持續無法開啟（串流可能已結束）"
                         last_failure_category = "live_ended"
                         break
-                    flv_url = flv_retry or flv_url
+                    retry_delay = get_retry_delay_seconds(
+                        restart_count,
+                        FAST_RETRY_LIMIT,
+                        FAST_RETRY_DELAY_SECONDS,
+                        BACKOFF_BASE_SECONDS,
+                        BACKOFF_MAX_SECONDS,
+                    )
                     orig_hls = live_url_retry if is_hls_url(live_url_retry) else orig_hls
                     hd_url = getHDLiveUrl(orig_hls) if orig_hls else hd_url
                     source_ladder = build_source_ladder(
                         orig_hls or live_url_retry, flv_url, hd_url if hd_url != orig_hls else ""
                     )
                     live_url = source_ladder[0][1] if source_ladder else live_url_retry
-                    current_nickname = nickname_retry or current_nickname
-                    current_avatar_url = avatar_retry
-                    current_liveimg_url = liveimg_retry
             else:
                 open_fail_exhausted_rounds = 0
-                # stall / AV abort: keep the working source, only refresh metadata
                 retry_delay = get_retry_delay_seconds(
                     restart_count,
                     FAST_RETRY_LIMIT,
@@ -953,17 +1004,6 @@ try:
                     BACKOFF_BASE_SECONDS,
                     BACKOFF_MAX_SECONDS,
                 )
-                live_url_retry, session_id_retry, nickname_retry, avatar_retry, liveimg_retry, flv_retry = (
-                    refresh_source_info()
-                )
-                if live_url_retry == False or live_url_retry == "":
-                    verify_reason = "重啟時直播已結束"
-                    last_failure_category = "live_ended"
-                    break
-                flv_url = flv_retry or flv_url
-                current_nickname = nickname_retry or current_nickname
-                current_avatar_url = avatar_retry
-                current_liveimg_url = liveimg_retry
 
             print("** retry delay: %ss" % retry_delay)
             time.sleep(retry_delay)
@@ -1015,3 +1055,4 @@ try:
     )
 finally:
     remove_lock()
+    cleanup_old_logs(os.path.join(current_path, "log"))

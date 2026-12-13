@@ -14,7 +14,7 @@ import argparse
 import ctypes
 
 from ttp_langLiveRecorder import ttpLangLiveRecorder
-from recorder_core import normalize_audio_record_engine
+from recorder_core import atomic_write_json, normalize_audio_record_engine
 
 sys.stdout.reconfigure(encoding='utf-8')
 
@@ -230,8 +230,7 @@ def check_onlive():
             })
 
     try:
-        with open(CHECKER_STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(snapshot, f, ensure_ascii=False, indent=2)
+        atomic_write_json(CHECKER_STATE_FILE, snapshot, indent=2)
     except Exception as e:
         print("failed to write dashboard state", e)
 

@@ -130,6 +130,10 @@ class RecorderCoreTests(unittest.TestCase):
         self.assertIn("error", remux_cmd)
         self.assertNotIn("-reconnect", remux_cmd)
         self.assertIn("+genpts+discardcorrupt", remux_cmd)
+        self.assertIn("-m3u8_hold_counters", remux_cmd)
+        self.assertEqual(remux_cmd[remux_cmd.index("-m3u8_hold_counters") + 1], "8")
+        self.assertIn("-rw_timeout", remux_cmd)
+        self.assertEqual(remux_cmd[remux_cmd.index("-rw_timeout") + 1], "10000000")
         self.assertNotIn("-report", remux_cmd)
         proxied = build_ffmpeg_record_cmd(
             "ffmpeg", "http://example/live.m3u8", "out.ts", "remux", http_proxy="http://127.0.0.1:9"
@@ -248,6 +252,99 @@ class RecorderCoreTests(unittest.TestCase):
         self.assertTrue(qname.startswith(b"\x01a\x07100ycdn\x03com\x00"))
         ip_addr = resolve_ipv4_public("dns.google")
         self.assertTrue(ip_addr)
+
+    def test_atomic_write_json_and_cleanup_logs(self):
+        import json
+        import os
+        import tempfile
+        import time
+        from recorder_core import atomic_write_json, cleanup_old_logs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "sub", "state.json")
+            atomic_write_json(target, {"ok": True, "count": 3})
+            with open(target, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            self.assertEqual(loaded, {"ok": True, "count": 3})
+
+            log_dir = os.path.join(tmp, "log")
+            os.makedirs(log_dir, exist_ok=True)
+            for idx in range(5):
+                p = os.path.join(log_dir, f"ffmpeg-stderr-{idx}.log")
+                with open(p, "w", encoding="utf-8") as lf:
+                    lf.write("log")
+                if idx == 0:
+                    old_ts = time.time() - 20 * 86400
+                    os.utime(p, (old_ts, old_ts))
+            removed = cleanup_old_logs(log_dir, max_files=2, max_age_days=14)
+            self.assertEqual(removed, 3)
+            self.assertEqual(len(os.listdir(log_dir)), 2)
+
+    def test_cleanup_empty_file_and_probe_stream_url(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+        from recorder_core import cleanup_empty_file, probe_stream_url_alive
+
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_p = os.path.join(tmp, "empty.ts")
+            nonempty_p = os.path.join(tmp, "data.ts")
+            with open(empty_p, "wb") as f:
+                pass
+            with open(nonempty_p, "wb") as f:
+                f.write(b"1234")
+            self.assertTrue(cleanup_empty_file(empty_p))
+            self.assertFalse(os.path.exists(empty_p))
+            self.assertFalse(cleanup_empty_file(nonempty_p))
+            self.assertTrue(os.path.exists(nonempty_p))
+
+        class _Resp:
+            status = 200
+            def __init__(self, body):
+                self._body = body
+            def read(self, _n=-1):
+                return self._body
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        with patch("urllib.request.urlopen", return_value=_Resp(b"#EXTM3U\n#EXTINF:2.0,\nseg.ts\n")):
+            ok, msg = probe_stream_url_alive("https://example.com/live.m3u8")
+            self.assertTrue(ok)
+            self.assertEqual(msg, "ok")
+
+        with patch("urllib.request.urlopen", return_value=_Resp(b"#EXTM3U\n#EXT-X-ENDLIST\n")):
+            ok, msg = probe_stream_url_alive("https://example.com/live.m3u8")
+            self.assertFalse(ok)
+            self.assertEqual(msg, "hls_endlist")
+
+        ok, msg = probe_stream_url_alive("not-a-url")
+        self.assertFalse(ok)
+        self.assertEqual(msg, "invalid_url")
+
+    def test_p2_av_gap_float_and_video_only_streak(self):
+        from recorder_core import next_video_only_probe_streak, normalize_recorder_config
+
+        cfg = normalize_recorder_config({
+            "max_av_duration_gap_seconds": 0.1,
+            "av_gap_consecutive_count": 0,
+            "video_only_probe_fail_count": 3,
+        })
+        self.assertEqual(cfg["max_av_duration_gap_seconds"], 0.5)
+        self.assertEqual(cfg["av_gap_consecutive_count"], 1)
+        self.assertEqual(cfg["video_only_probe_fail_count"], 3)
+
+        cfg_ok = normalize_recorder_config({"max_av_duration_gap_seconds": 1.0})
+        self.assertEqual(cfg_ok["max_av_duration_gap_seconds"], 1.0)
+        self.assertEqual(cfg_ok["av_gap_consecutive_count"], 2)
+
+        s = next_video_only_probe_streak(0, 100.0, None, "")
+        self.assertEqual(s, 1)
+        s = next_video_only_probe_streak(s, 103.0, None, "")
+        self.assertEqual(s, 2)
+        s = next_video_only_probe_streak(s, 106.0, 105.7, "")
+        self.assertEqual(s, 0)
 
 
 if __name__ == "__main__":

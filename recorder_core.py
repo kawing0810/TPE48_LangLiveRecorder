@@ -5,6 +5,8 @@ import json
 import os
 import re
 import subprocess
+import tempfile
+import time
 from copy import deepcopy
 
 
@@ -18,9 +20,11 @@ DEFAULT_RECORDER_CONFIG = {
     "backoff_base_seconds": 5,
     "backoff_max_seconds": 60,
     "output_mode": "remux",
-    "max_av_duration_gap_seconds": 30,
+    "max_av_duration_gap_seconds": 1.0,
+    "av_gap_consecutive_count": 2,
     "av_check_interval_seconds": 3,
     "audio_only_probe_fail_count": 1,
+    "video_only_probe_fail_count": 2,
     "ffmpeg_loglevel": "error",
     "ffmpeg_reconnect": False,
     "use_dns_fallback_proxy": False,
@@ -52,6 +56,13 @@ def _to_int(value, default):
         return int(default)
 
 
+def _to_float(value, default):
+    try:
+        return float(value)
+    except Exception:
+        return float(default)
+
+
 def clamp(value, minimum, maximum):
     return max(minimum, min(maximum, value))
 
@@ -63,6 +74,7 @@ def normalize_recorder_config(raw_cfg):
     for key, default in DEFAULT_RECORDER_CONFIG.items():
         if key in (
             "output_mode",
+            "max_av_duration_gap_seconds",
             "ffmpeg_loglevel",
             "ffmpeg_reconnect",
             "use_dns_fallback_proxy",
@@ -83,11 +95,17 @@ def normalize_recorder_config(raw_cfg):
     cfg["backoff_max_seconds"] = clamp(cfg["backoff_max_seconds"], 1, 3600)
     if cfg["backoff_max_seconds"] < cfg["backoff_base_seconds"]:
         cfg["backoff_max_seconds"] = cfg["backoff_base_seconds"]
-    cfg["max_av_duration_gap_seconds"] = clamp(
-        _to_int(source.get("max_av_duration_gap_seconds", cfg["max_av_duration_gap_seconds"]),
-                cfg["max_av_duration_gap_seconds"]),
-        5,
-        600,
+    cfg["max_av_duration_gap_seconds"] = round(clamp(
+        _to_float(source.get("max_av_duration_gap_seconds", cfg["max_av_duration_gap_seconds"]),
+                  cfg["max_av_duration_gap_seconds"]),
+        0.5,
+        600.0,
+    ), 2)
+    cfg["av_gap_consecutive_count"] = clamp(
+        _to_int(source.get("av_gap_consecutive_count", cfg["av_gap_consecutive_count"]),
+                cfg["av_gap_consecutive_count"]),
+        1,
+        10,
     )
     cfg["av_check_interval_seconds"] = clamp(
         _to_int(source.get("av_check_interval_seconds", cfg["av_check_interval_seconds"]),
@@ -98,6 +116,12 @@ def normalize_recorder_config(raw_cfg):
     cfg["audio_only_probe_fail_count"] = clamp(
         _to_int(source.get("audio_only_probe_fail_count", cfg["audio_only_probe_fail_count"]),
                 cfg["audio_only_probe_fail_count"]),
+        1,
+        20,
+    )
+    cfg["video_only_probe_fail_count"] = clamp(
+        _to_int(source.get("video_only_probe_fail_count", cfg["video_only_probe_fail_count"]),
+                cfg["video_only_probe_fail_count"]),
         1,
         20,
     )
@@ -217,8 +241,9 @@ def build_ffmpeg_record_cmd(
         cmd.extend(["-fflags", "+genpts+discardcorrupt"])
     # HLS-only demuxer option; invalid for FLV/other inputs.
     if is_hls_url(live_url):
-        cmd.extend(["-m3u8_hold_counters", "100"])
+        cmd.extend(["-m3u8_hold_counters", "8"])
     cmd.extend([
+        "-rw_timeout", "10000000",
         "-hide_banner",
         "-loglevel", loglevel,
         "-stats",
@@ -443,6 +468,18 @@ def next_audio_only_probe_streak(streak, video_duration, audio_duration, probe_e
     return 0
 
 
+def is_video_only_partial_probe(video_duration, audio_duration, probe_error=""):
+    if probe_error:
+        return False
+    return video_duration is not None and audio_duration is None
+
+
+def next_video_only_probe_streak(streak, video_duration, audio_duration, probe_error=""):
+    if is_video_only_partial_probe(video_duration, audio_duration, probe_error):
+        return streak + 1
+    return 0
+
+
 def disk_free_bytes(path):
     """Return free bytes for the drive/volume containing path, or None on error."""
     try:
@@ -663,3 +700,123 @@ def probe_av_durations_ffprobe(base_path, output_file, ffprobe_bin=None, timeout
         return video_duration, audio_duration, "ffprobe", ""
     except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as exc:
         return None, None, "ffprobe", str(exc)
+
+
+def atomic_write_json(path, data, indent=2):
+    """Write JSON atomically via a same-directory temp file and os.replace."""
+    target = os.path.abspath(path)
+    parent = os.path.dirname(target)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=parent or ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=indent)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+        return True
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def cleanup_old_logs(log_dir, max_files=200, max_age_days=14):
+    """Prune old ffmpeg log files beyond max_age_days or max_files."""
+    if not log_dir or not os.path.isdir(log_dir):
+        return 0
+    now = time.time()
+    cutoff = now - max(1, int(max_age_days)) * 86400
+    entries = []
+    try:
+        for name in os.listdir(log_dir):
+            if not (name.startswith("ffmpeg-") and name.endswith(".log")):
+                continue
+            full = os.path.join(log_dir, name)
+            try:
+                st = os.stat(full)
+                if os.path.isfile(full):
+                    entries.append((st.st_mtime, full))
+            except OSError:
+                continue
+    except OSError:
+        return 0
+
+    removed = 0
+    kept = []
+    for mtime, full in entries:
+        if mtime < cutoff:
+            try:
+                os.remove(full)
+                removed += 1
+            except OSError:
+                kept.append((mtime, full))
+        else:
+            kept.append((mtime, full))
+
+    if max_files and len(kept) > int(max_files):
+        kept.sort(key=lambda item: item[0], reverse=True)
+        for _mtime, full in kept[int(max_files):]:
+            try:
+                os.remove(full)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def cleanup_empty_file(path):
+    """Delete a 0-byte failed segment file if it exists; return True if removed."""
+    if not path:
+        return False
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) == 0:
+            os.remove(path)
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def probe_stream_url_alive(url, timeout=3.0):
+    """Fast HTTP/m3u8 pre-flight check (<1s-3s) before spawning ffmpeg on retry."""
+    import ssl
+    import urllib.error
+    import urllib.request
+
+    if not url or not str(url).startswith(("http://", "https://")):
+        return False, "invalid_url"
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": FFMPEG_USER_AGENT,
+            "Referer": "https://www.lang.live/",
+            "Origin": "https://www.lang.live",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
+            status = getattr(resp, "status", None)
+            if status is None and hasattr(resp, "getcode"):
+                status = resp.getcode()
+            if status != 200:
+                return False, f"http_{status}"
+            if is_hls_url(url):
+                body = resp.read(65536).decode("utf-8", errors="replace")
+                if "#EXTM3U" not in body:
+                    return False, "invalid_m3u8"
+                if "#EXT-X-ENDLIST" in body:
+                    return False, "hls_endlist"
+            return True, "ok"
+    except urllib.error.HTTPError as exc:
+        return False, f"http_{exc.code}"
+    except Exception as exc:
+        return False, str(exc)[:120]

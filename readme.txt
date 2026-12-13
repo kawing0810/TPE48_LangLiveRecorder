@@ -1,8 +1,96 @@
 TPE48 LangLiveRecorder
 ======================================
 
-本文件最後更新：2026-06-24
+本文件最後更新：2026-10-07
 
+版本：5.2.2-alpha（主控制面改 Tk；設定 L1–L3；監控追平 5.2.1）
+資料夾：E:\LangLiveRecorder_Alpha5
+
+本版與正在使用的 LangLiveRecorder_Alpha4 / LangAudioRecorder_v1 分開，
+請勿同時對同一房號開兩套錄影器以免搶流。
+
+產品方向：
+- 對標體驗：配信確認君（監控名單、開播狀態、自動／手動錄、錄中與歷史）
+- 主控制面：Tk Dashboard（Round 5c 定案）；Web 儀表板降為選用（dashboard.bat）
+- Tkinter：主值班面（監控＋設定）；不再「維護模式」
+- adhoc.bat：保留（互動手動補錄入口；內部仍呼叫 record.bat）
+- 網路策略：5.1 主路徑直連；dns_fallback_proxy.py 已封存至 tools/_archived
+- 本機 Web 埠：預設 8787；占用則自動遞增（選用瀏覽器儀表板時）
+- 爆碟續錄：主碟空間不足 → 自動改寫 G:\LangLiveRecorder_Alpha5 新檔繼續
+- 5.2（已定 B，已實作）：狀態文案統一；失敗建議；輸出碟／換碟顯示
+- 5.2.1：Web UX（首屏／過濾／歷史砍欄／HLS 預設藏）；Web 此後凍結新 UX
+- 5.2.2（本版）：Tk 為主；run.bat 開 Tk；設定 L1／L2／L3；監控追平 5.2.1
+- PKG／綠色 zip：下次會議再定
+- 備援錄影：規格先審、實作掛 6.0；record.bat 預設不同步備援（ENABLE_BACKUP=1 才開）
+- 團隊：核心 8 + 擴編 OPS（驗收）+ PKG（打包）；DOC 可兼職
+- 版本路線（已定 A）：5.1 日常 → 5.2／5.2.1 Web 體驗 → 5.2.2 Tk 主控（本版）→ 5.3 綠色 exe → 6.0 備援 Y
+- Round 3：Instagram／多平台計劃取消；ig_* 草稿已刪除
+- Round 4：5.2＝B；proxy 封存；PKG 下次再定
+- Round 5：Web UX Q1A–Q7A → 5.2.1
+- Round 5c：Tk 主控 T1A T2A T3AB T4B T5C T6A → 5.2.2
+- 最終目標：打包成 exe（內建／旁置 ffmpeg，雙擊即用）
+
+5.2.2 重點：
+- run.bat：開 A5-TK（tkinter_dashboard）＋ checker；不再自動開瀏覽器
+- Tk 設定：L1 輸出／備援／爆碟門檻；L2 stall；L3 gate；儲存二次確認
+- Tk 監控：錄影中 → 需注意 → 值班關注；篩選預設「值班關注」
+- 歷史／錄影中：模式、輸出碟、值班建議（status_copy）
+- Web：dashboard.bat 仍可用，凍結新 UX
+
+5.2.1 重點：
+- 首屏：錄影中 → 需注意失敗 → 關注名單 → 歷史；HLS 原型預設摺疊（?hls=1）
+- 名單預設「僅值班關注」（開播／錄影／相關失敗）；可切「顯示全部」
+- 歷史砍欄：暱稱｜模式｜結果｜碟｜建議（含分類）｜結束
+- 維持 10 秒 meta refresh（保留 query）
+
+5.2 重點：
+- run.bat 曾開 Web dashboard（5.2.2 改 Tk）
+- status_copy.py：離線／直播 Y／聲播 A／錄影中／成功／失敗＋失敗建議
+- dashboard：輸出碟欄、備援碟計數、歷史「值班建議」欄
+- 爆碟換 G: 行為承 5.1
+
+5.1 重點：
+- 主錄影路徑不再啟動 DNS fallback proxy（設定開關亦忽略）
+- active／history 寫入 mode／kind（live·Y／audio·A）
+- dashboard 顯示直播 Y／聲播 A 標籤與分開計數
+- dashboard 埠預設 8787，衝突自動遞增
+- gate 支援 --mode all|live|audio|split
+- 磁碟空間不足時自動換到 G:\LangLiveRecorder_Alpha5 開新檔續錄
+- Instagram 相關草稿已刪除
+
+輸出路徑：
+- 預設寫在專案目錄（E:\LangLiveRecorder_Alpha5）
+- 剩餘空間低於 disk_min_free_mb（預設 2048MB）→ 換碟至 fallback_output_dir
+  （預設 G:\LangLiveRecorder_Alpha5，啟動時自動建立）
+- 可在 config.json → recorder.output_dir / fallback_output_dir 調整
+
+新增：
+- 同一套 checker 同時看 langweb（直播）與 audiolive（聲播）
+- 輸出檔名（定案）：聲播 `{id}A_時間.ts`，直播 `{id}Y_時間.ts`
+- 視窗標題：A5-LIVE / A5-AUDIO，不與 Alpha4 的 TTP 標題衝突
+- 聲播不套用「有聲無畫」失敗邏輯
+
+名單：
+- members.json 共用
+- 平台前提：同一帳號不會同時進行直播與聲播
+- checker 先查 langweb，沒開播再查 audiolive，用來判定當下模式（Y 或 A）
+
+啟動：
+> run.bat
+  （自動開 Tk Dashboard＋checker）
+
+單獨開 Tk：
+> tkinter_dashboard.bat
+
+選用瀏覽器儀表板（凍結新 UX）：
+> dashboard.bat
+
+手動：
+> record.bat {room_id} live
+> record.bat {room_id} audio
+
+
+--------------------------------------
 --------------------------------------
 專案定位
 --------------------------------------
@@ -19,8 +107,8 @@ TPE48 LangLiveRecorder 用於監控 Lang Live 開播狀態，並透過 ffmpeg �
 --------------------------------------
 目前版本與追蹤方式
 --------------------------------------
-- 建議版本字串：4.5.3-alpha（開發線）
-- 建議 Git tag：v4.5.3-alpha
+- 建議版本字串：5.2.2-alpha
+- 建議 Git tag：v5.2.2-alpha
 - 目前主要分支：alpha5-dev
 - 正式發版基底：master
 
@@ -43,8 +131,11 @@ TPE48 LangLiveRecorder 用於監控 Lang Live 開播狀態，並透過 ffmpeg �
 - ttp_checker.py：輪詢與啟動錄影器
 - ttp_recorder.py：錄影主流程、卡住重啟、錄影結果驗證
 - recorder_core.py：失敗分類、退避、參數正規化（可測試邏輯）
-- dashboard.py：本機 Web 儀表板
+- dashboard.py：本機 Web 儀表板（5.2：建議／輸出碟）
+- status_copy.py：狀態文案與失敗建議
 - tkinter_dashboard.py：桌面控制台（監控總覽、設定、操作）
+- docs/backup_recorder_spec.md：備援錄影完整規格（先 Y；通過前不實作）
+- tools/_archived/：封存模組（dns_fallback_proxy.py）
 - alpha5_gate.py：品質門檻檢查腳本
 - monthly_quality_report.py：月度品質報告輸出
 
@@ -143,26 +234,31 @@ docs/release_train.md
 
 
 --------------------------------------
-近期版本重點（4.5.3-alpha）
+近期版本重點（5.2.2-alpha）
 --------------------------------------
-- 錄影中每 3 秒 ffprobe 檢查 A/V duration gap（超過 max_av_duration_gap_seconds 停段重啟）
-- 連續 probe 僅有 audio、無 video 時立即停段（audio_only_probe_fail_count，預設 1）
-- ffmpeg console 預設 loglevel error，隱藏 HLS 正常 EOF 警告；關閉 reconnect（與 m3u8 不相容）
-- stall 重啟、結束驗證、probe 後備邏輯集中於 recorder_core.py
+- 主控制面改 Tk；run.bat 開 A5-TK＋checker
+- Tk 設定 L1／L2／L3；監控追平 5.2.1（過濾／碟／建議）
+- Web dashboard 降為選用並凍結新 UX
 
-上一版（4.5.2-alpha）重點：
-- stall 重啟一律新檔名，避免 -y 覆寫同一檔造成時間軸錯亂（畫面加速/後段無聲）
-- 錄完驗證視訊/音訊 duration 差（max_av_duration_gap_seconds，預設 30 秒）
-- 預設 stall 偵測 15 秒、開場 grace 5 秒（config.json 可調）
-- 預設 remux 錄影（genpts、A/V map、mux 參數順序修正）
-- 錄影決策邏輯模組化（recorder_core.py、output_mode 設定）
-- Gate / 月報與 CI 串接
-- 測試基礎建立（test_recorder_core.py / test_alpha5_gate.py）
+上一版（5.2.1-alpha）重點：
+- UI/UX Round5：Web 首屏重排、名單預設過濾、歷史砍欄、HLS 預設藏
+- 維持 meta refresh；皮膚本場跳過
 
-上一版（4.5.1-alpha）重點：
-- remux 長場錄影實測通過（播放順暢、聲畫同步）
-- 錄畫模式 MVP（record_mvp_launcher.py）
-- 監控總覽優化（新開播提示、排序、狀態可讀性）
+上一版（5.2.0-alpha）重點：
+- run.bat 單一入口：開 dashboard（自動開瀏覽器）＋ checker
+- 狀態文案統一（status_copy.py）；歷史「值班建議」
+- dashboard 顯示輸出碟／備援碟計數；換碟分類標示
+- 承 5.1：直連、Y／A、埠遞增、爆碟換 G:
+
+上一版（5.1.0-alpha）重點：
+- 主路徑斷開 DNS fallback proxy（後封存至 tools/_archived）
+- active／history 寫入 mode／kind；dashboard 顯示直播 Y／聲播 A
+- alpha5_gate 支援 --mode all|live|audio|split
+- record.bat 備援改為 ENABLE_BACKUP=1 才同步（正式備援仍掛 6.0）
+- 版本字串統一 5.1.0-alpha
+
+上一版（5.0.0-alpha）重點：
+- 合併直播＋聲播；輸出 A_／Y_；checker 互斥偵測
 
 
 --------------------------------------

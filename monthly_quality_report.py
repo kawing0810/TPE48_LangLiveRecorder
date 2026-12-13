@@ -70,7 +70,9 @@ def save_markdown_report(path, lines):
 
 def evaluate_records(records, min_records, min_success_rate, max_avg_restarts, max_short_ratio):
     total = len(records)
-    success_count = len([r for r in records if r.get("success") is True])
+    from recorder_core import is_success_record
+
+    success_count = len([r for r in records if is_success_record(r)])
     success_rate = (success_count / total) if total > 0 else 0.0
     avg_restarts = (sum(int(r.get("restart_count", 0)) for r in records) / total) if total > 0 else 0.0
     short_segments = len([r for r in records if int(r.get("elapsed_seconds", 0)) < 120])

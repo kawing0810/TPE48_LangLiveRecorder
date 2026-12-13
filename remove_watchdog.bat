@@ -5,4 +5,4 @@ cd %~dp0
 
 REM remove watchdog from task scheduler
 
-schtasks /delete /tn "TTP Lang Live Watchdog"
+schtasks /delete /tn "TTP Lang Recorder Watchdog Alpha5"

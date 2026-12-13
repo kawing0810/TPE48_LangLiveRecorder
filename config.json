@@ -13,7 +13,15 @@
     "av_check_interval_seconds": 3,
     "audio_only_probe_fail_count": 1,
     "ffmpeg_loglevel": "error",
-    "ffmpeg_reconnect": false
+    "ffmpeg_reconnect": false,
+    "use_dns_fallback_proxy": false,
+    "output_dir": "",
+    "fallback_output_dir": "G:\\LangLiveRecorder_Alpha5",
+    "disk_min_free_mb": 2048,
+    "disk_check_interval_seconds": 15,
+    "bypass_engine": "loopback",
+    "bypass_audio_device": "",
+    "audio_record_engine": "bypass"
   },
   "alpha5_gate": {
     "days": 3,

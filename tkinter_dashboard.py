@@ -9,7 +9,23 @@ from tkinter import ttk, messagebox
 import urllib.request
 import ctypes
 
-from recorder_core import DEFAULT_RECORDER_CONFIG, normalize_recorder_config
+from recorder_core import (
+    DEFAULT_RECORDER_CONFIG,
+    is_success_record,
+    normalize_recorder_config,
+    stop_recording_by_uid,
+)
+from status_copy import (
+    advice_with_category,
+    drive_label,
+    is_duty_failure,
+    is_fallback_drive,
+    member_is_focus,
+    onair_label,
+    recent_fail_uids,
+    recording_state_label,
+    result_label,
+)
 
 try:
     import winsound
@@ -99,7 +115,7 @@ def setup_tk_scaling(root):
 class RecorderGui:
     def __init__(self, root):
         self.root = root
-        self.root.title("TPE48 LangLiveRecorder 4.5.1-alpha")
+        self.root.title("TPE48 LangLiveRecorder 5.2.2-alpha")
         self.root.geometry("1320x780")
         self.root.minsize(1120, 650)
 
@@ -109,9 +125,12 @@ class RecorderGui:
         self.summary_var = tk.StringVar(value="尚無快照資料")
         self.active_count_var = tk.StringVar(value="0")
         self.live_count_var = tk.StringVar(value="0")
+        self.audio_count_var = tk.StringVar(value="0")
+        self.attention_count_var = tk.StringVar(value="0")
+        self.fallback_count_var = tk.StringVar(value="0")
         self.history_count_var = tk.StringVar(value="0")
         self.search_var = tk.StringVar(value="")
-        self.filter_var = tk.StringVar(value="全部")
+        self.filter_var = tk.StringVar(value="值班關注")
         self.auto_refresh_var = tk.BooleanVar(value=True)
         self.refresh_seconds_var = tk.IntVar(value=8)
         self.alert_new_live_sound_var = tk.BooleanVar(value=True)
@@ -123,9 +142,14 @@ class RecorderGui:
         self.last_members_signature = None
         self.last_active_signature = None
         self.last_history_signature = None
-        self.last_monitor_live_signature = None
+        self.last_monitor_signature = None
+        self.last_attention_signature = None
         self.config_data = load_json(CONFIG_FILE, {})
+        self.fallback_dir = r"G:\LangLiveRecorder_Alpha5"
 
+        self.cfg_output_dir = tk.StringVar(value="")
+        self.cfg_fallback_output_dir = tk.StringVar(value="")
+        self.cfg_disk_min_free_mb = tk.StringVar(value="")
         self.cfg_stall_seconds = tk.StringVar(value="")
         self.cfg_max_stall_restarts = tk.StringVar(value="")
         self.cfg_stall_check_after = tk.StringVar(value="")
@@ -188,7 +212,7 @@ class RecorderGui:
         top.pack(fill=tk.X)
 
         ttk.Label(top, text="TPE48 LangLiveRecorder", style="Header.TLabel").pack(side=tk.LEFT)
-        ttk.Label(top, text="  桌面版 MVP", style="Sub.TLabel").pack(side=tk.LEFT, pady=(4, 0))
+        ttk.Label(top, text="  5.2.2 主控制面（Tk）", style="Sub.TLabel").pack(side=tk.LEFT, pady=(4, 0))
 
         toolbar = ttk.Frame(self.root, padding=(10, 0, 10, 6))
         toolbar.pack(fill=tk.X)
@@ -206,7 +230,13 @@ class RecorderGui:
         search_entry.pack(side=tk.LEFT, padx=(0, 6))
         search_entry.bind("<KeyRelease>", lambda _e: self.refresh_all_once())
         ttk.Label(toolbar, text="篩選").pack(side=tk.LEFT, padx=(6, 4))
-        filter_combo = ttk.Combobox(toolbar, textvariable=self.filter_var, state="readonly", width=8, values=["全部", "開播中", "錄影中"])
+        filter_combo = ttk.Combobox(
+            toolbar,
+            textvariable=self.filter_var,
+            state="readonly",
+            width=10,
+            values=["值班關注", "全部", "開播中", "錄影中"],
+        )
         filter_combo.pack(side=tk.LEFT, padx=(0, 6))
         filter_combo.bind("<<ComboboxSelected>>", lambda _e: self.refresh_all_once())
         ttk.Checkbutton(toolbar, text="自動刷新", variable=self.auto_refresh_var).pack(side=tk.LEFT, padx=(8, 4))
@@ -217,9 +247,12 @@ class RecorderGui:
 
         cards = ttk.Frame(self.root, padding=(10, 0, 10, 8))
         cards.pack(fill=tk.X)
-        self.build_stat_card(cards, "目前開播", self.live_count_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
-        self.build_stat_card(cards, "錄影中", self.active_count_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8)
-        self.build_stat_card(cards, "歷史筆數", self.history_count_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0))
+        self.build_stat_card(cards, "直播 Y", self.live_count_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self.build_stat_card(cards, "聲播 A", self.audio_count_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        self.build_stat_card(cards, "錄影中", self.active_count_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        self.build_stat_card(cards, "需注意", self.attention_count_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        self.build_stat_card(cards, "備援碟", self.fallback_count_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        self.build_stat_card(cards, "歷史筆數", self.history_count_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(6, 0))
 
         ttk.Label(self.root, textvariable=self.summary_var, style="Sub.TLabel").pack(anchor="w", padx=12, pady=(0, 4))
 
@@ -264,52 +297,66 @@ class RecorderGui:
         tip.pack(fill=tk.X)
         ttk.Label(
             tip,
-            text="配信監控：先看「目前開播中」，再確認錄影狀態（對齊配信確認くん式主畫面）",
+            text="值班首屏（對齊 5.2.1）：錄影中 → 需注意失敗 → 關注名單。篩選預設「值班關注」。",
             style="Sub.TLabel",
         ).pack(anchor="w")
 
-        live_box = ttk.LabelFrame(self.tab_monitor, text="目前開播中", padding=8)
-        live_box.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+        active_box = ttk.LabelFrame(self.tab_monitor, text="錄影中", padding=8)
+        active_box.pack(fill=tk.BOTH, expand=False, padx=8, pady=(0, 6))
+        acols = ("nickname", "uid", "mode", "drive", "started_at", "restart_count")
+        self.monitor_active_tree = ttk.Treeview(active_box, columns=acols, show="headings", height=5)
+        for key, text, width, anchor in (
+            ("nickname", "暱稱", 160, "w"),
+            ("uid", "UID", 100, tk.CENTER),
+            ("mode", "模式", 80, tk.CENTER),
+            ("drive", "輸出碟", 100, tk.CENTER),
+            ("started_at", "開始", 150, tk.CENTER),
+            ("restart_count", "重啟", 60, tk.CENTER),
+        ):
+            self.monitor_active_tree.heading(key, text=text)
+            self.monitor_active_tree.column(key, width=width, anchor=anchor)
+        self.monitor_active_tree.pack(fill=tk.BOTH, expand=True)
+        self.monitor_active_tree.bind("<Double-1>", lambda _e: self.stop_selected_monitor_active())
 
-        cols = ("nickname", "uid", "recording", "checker_launch")
-        self.monitor_live_tree = ttk.Treeview(live_box, columns=cols, show="headings", height=8)
-        self.monitor_live_tree.heading("nickname", text="暱稱")
-        self.monitor_live_tree.heading("uid", text="UID")
-        self.monitor_live_tree.heading("recording", text="錄影狀態")
-        self.monitor_live_tree.heading("checker_launch", text="Checker 本次觸發")
-        self.monitor_live_tree.column("nickname", width=200)
-        self.monitor_live_tree.column("uid", width=120, anchor=tk.CENTER)
-        self.monitor_live_tree.column("recording", width=120, anchor=tk.CENTER)
-        self.monitor_live_tree.column("checker_launch", width=140, anchor=tk.CENTER)
-        self.monitor_live_tree.pack(fill=tk.BOTH, expand=True)
-        self.monitor_live_tree.bind("<Double-1>", lambda _e: self.start_selected_monitor_live())
+        attn_box = ttk.LabelFrame(self.tab_monitor, text="需注意（最近失敗）", padding=8)
+        attn_box.pack(fill=tk.BOTH, expand=False, padx=8, pady=(0, 6))
+        fcols = ("nickname", "mode", "drive", "advice", "ended_at")
+        self.monitor_attention_tree = ttk.Treeview(attn_box, columns=fcols, show="headings", height=5)
+        for key, text, width, anchor in (
+            ("nickname", "暱稱", 140, "w"),
+            ("mode", "模式", 80, tk.CENTER),
+            ("drive", "輸出碟", 100, tk.CENTER),
+            ("advice", "值班建議", 420, "w"),
+            ("ended_at", "結束", 150, tk.CENTER),
+        ):
+            self.monitor_attention_tree.heading(key, text=text)
+            self.monitor_attention_tree.column(key, width=width, anchor=anchor)
+        self.monitor_attention_tree.pack(fill=tk.BOTH, expand=True)
 
-        roster_box = ttk.LabelFrame(self.tab_monitor, text="監控名單（開播優先排序）", padding=8)
+        roster_box = ttk.LabelFrame(self.tab_monitor, text="值班關注名單（受上方篩選控制）", padding=8)
         roster_box.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
-
-        rcols = ("nickname", "uid", "is_live", "recording", "last_live")
-        self.monitor_roster_tree = ttk.Treeview(roster_box, columns=rcols, show="headings", height=14)
-        self.monitor_roster_tree.heading("nickname", text="暱稱")
-        self.monitor_roster_tree.heading("uid", text="UID")
-        self.monitor_roster_tree.heading("is_live", text="開播")
-        self.monitor_roster_tree.heading("recording", text="錄影狀態")
-        self.monitor_roster_tree.heading("last_live", text="上次開播偵測")
-        self.monitor_roster_tree.column("nickname", width=200)
-        self.monitor_roster_tree.column("uid", width=120, anchor=tk.CENTER)
-        self.monitor_roster_tree.column("is_live", width=72, anchor=tk.CENTER)
-        self.monitor_roster_tree.column("recording", width=120, anchor=tk.CENTER)
-        self.monitor_roster_tree.column("last_live", width=180, anchor=tk.CENTER)
+        rcols = ("nickname", "uid", "status", "recording", "last_live")
+        self.monitor_roster_tree = ttk.Treeview(roster_box, columns=rcols, show="headings", height=12)
+        for key, text, width, anchor in (
+            ("nickname", "暱稱", 180, "w"),
+            ("uid", "UID", 110, tk.CENTER),
+            ("status", "狀態", 90, tk.CENTER),
+            ("recording", "錄影狀態", 100, tk.CENTER),
+            ("last_live", "上次開播偵測", 160, tk.CENTER),
+        ):
+            self.monitor_roster_tree.heading(key, text=text)
+            self.monitor_roster_tree.column(key, width=width, anchor=anchor)
         self.monitor_roster_tree.pack(fill=tk.BOTH, expand=True)
         self.monitor_roster_tree.bind("<Double-1>", lambda _e: self.start_selected_monitor_roster())
 
-    def start_selected_monitor_live(self):
-        selected = self.monitor_live_tree.selection()
+    def stop_selected_monitor_active(self):
+        selected = self.monitor_active_tree.selection()
         if not selected:
             return
-        uid = self.monitor_live_tree.item(selected[0], "values")[1]
+        uid = self.monitor_active_tree.item(selected[0], "values")[1]
         if not uid or uid == "-":
             return
-        self.start_member_by_uid(uid)
+        self.stop_member_by_uid(uid)
 
     def start_selected_monitor_roster(self):
         selected = self.monitor_roster_tree.selection()
@@ -356,7 +403,7 @@ class RecorderGui:
             nickname = m.get("nickname", "") or "-"
             is_live = bool(m.get("is_live"))
             launched = bool(m.get("launched_recorder"))
-            is_recording = uid in active_data
+            is_recording = uid in active_data or ("%s_A" % uid) in active_data
 
             # Tkinter 沒有原生圓角 Frame，改用柔和外框與內邊距來呈現較圓滑視覺
             card = tk.Frame(
@@ -385,11 +432,13 @@ class RecorderGui:
             tk.Label(inner, text=nickname, bg="#ffffff", fg="#202020", font=(self.ui_font, 11, "bold")).grid(row=0, column=1, sticky="w")
             tk.Label(inner, text="UID: {0}".format(uid), bg="#ffffff", fg="#787878", font=(self.ui_font, 9)).grid(row=1, column=1, sticky="w", pady=(1, 3))
 
-            status_text = "開播中" if is_live else "離線"
-            status_color = "#33d17a" if is_live else "#ff6b6b"
+            status_text = onair_label(is_live, m.get("is_audio"), m.get("mode"), m.get("kind"))
+            status_color = "#33d17a" if is_live else ("#e5a000" if m.get("is_audio") else "#ff6b6b")
             tk.Label(inner, text=status_text, bg="#ffffff", fg=status_color, font=(self.ui_font, 10, "bold")).grid(row=2, column=1, sticky="w")
 
-            rec_text = "錄影中" if is_recording else ("已觸發" if launched else "未錄影")
+            rec_text = recording_state_label(is_recording, launched)
+            if rec_text == "-":
+                rec_text = "未錄影"
             rec_color = "#FF7A32" if is_recording else "#7f7f7f"
             tk.Label(inner, text=rec_text, bg="#ffffff", fg=rec_color, font=(self.ui_font, 9)).grid(row=3, column=1, sticky="w", pady=(1, 4))
 
@@ -465,19 +514,19 @@ class RecorderGui:
         toolbar = ttk.Frame(self.tab_members, padding=6)
         toolbar.pack(fill=tk.X)
         ttk.Button(toolbar, text="對選取成員立即錄影", command=self.start_selected_member).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Label(toolbar, text="提示：雙擊可快速錄影", style="Sub.TLabel").pack(side=tk.LEFT)
+        ttk.Label(toolbar, text="提示：雙擊可快速錄影；篩選見上方工具列", style="Sub.TLabel").pack(side=tk.LEFT)
 
-        cols = ("uid", "nickname", "is_live", "recording", "checker_launch", "last_live")
+        cols = ("uid", "nickname", "status", "recording", "checker_launch", "last_live")
         self.member_tree = ttk.Treeview(self.tab_members, columns=cols, show="headings", height=24)
         self.member_tree.heading("uid", text="UID")
         self.member_tree.heading("nickname", text="暱稱")
-        self.member_tree.heading("is_live", text="開播狀態")
+        self.member_tree.heading("status", text="狀態")
         self.member_tree.heading("recording", text="錄影狀態")
         self.member_tree.heading("checker_launch", text="Checker 觸發")
         self.member_tree.heading("last_live", text="上次開播偵測")
         self.member_tree.column("uid", width=120, anchor=tk.CENTER)
         self.member_tree.column("nickname", width=180)
-        self.member_tree.column("is_live", width=88, anchor=tk.CENTER)
+        self.member_tree.column("status", width=88, anchor=tk.CENTER)
         self.member_tree.column("recording", width=100, anchor=tk.CENTER)
         self.member_tree.column("checker_launch", width=100, anchor=tk.CENTER)
         self.member_tree.column("last_live", width=170, anchor=tk.CENTER)
@@ -490,42 +539,36 @@ class RecorderGui:
         ttk.Button(toolbar, text="停止選取錄影", command=self.stop_selected_recording).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Label(toolbar, text="提示：雙擊可停止錄影", style="Sub.TLabel").pack(side=tk.LEFT)
 
-        cols = ("uid", "nickname", "started_at", "restart_count", "last_failure_reason", "output_file")
+        cols = ("uid", "nickname", "mode", "drive", "started_at", "restart_count", "last_failure_reason", "output_file")
         self.active_tree = ttk.Treeview(self.tab_active, columns=cols, show="headings", height=24)
-        self.active_tree.heading("uid", text="UID")
-        self.active_tree.heading("nickname", text="暱稱")
-        self.active_tree.heading("started_at", text="開始時間")
-        self.active_tree.heading("restart_count", text="重啟次數")
-        self.active_tree.heading("last_failure_reason", text="最後失敗原因")
-        self.active_tree.heading("output_file", text="輸出檔案")
-        self.active_tree.column("uid", width=130, anchor=tk.CENTER)
-        self.active_tree.column("nickname", width=180)
-        self.active_tree.column("started_at", width=180, anchor=tk.CENTER)
-        self.active_tree.column("restart_count", width=90, anchor=tk.CENTER)
-        self.active_tree.column("last_failure_reason", width=220)
-        self.active_tree.column("output_file", width=460)
+        for key, text, width, anchor in (
+            ("uid", "UID", 110, tk.CENTER),
+            ("nickname", "暱稱", 140, "w"),
+            ("mode", "模式", 80, tk.CENTER),
+            ("drive", "輸出碟", 100, tk.CENTER),
+            ("started_at", "開始時間", 150, tk.CENTER),
+            ("restart_count", "重啟", 60, tk.CENTER),
+            ("last_failure_reason", "最後失敗原因", 180, "w"),
+            ("output_file", "輸出檔案", 320, "w"),
+        ):
+            self.active_tree.heading(key, text=text)
+            self.active_tree.column(key, width=width, anchor=anchor)
         self.active_tree.pack(fill=tk.BOTH, expand=True, padx=6, pady=(0, 6))
         self.active_tree.bind("<Double-1>", lambda _e: self.stop_selected_recording())
 
     def build_history_tab(self):
-        cols = ("ended_at", "uid", "nickname", "success", "restarts", "category", "reason", "elapsed")
+        cols = ("nickname", "mode", "result", "drive", "advice", "ended_at")
         self.history_tree = ttk.Treeview(self.tab_history, columns=cols, show="headings", height=26)
-        self.history_tree.heading("ended_at", text="結束時間")
-        self.history_tree.heading("uid", text="UID")
-        self.history_tree.heading("nickname", text="暱稱")
-        self.history_tree.heading("success", text="結果")
-        self.history_tree.heading("restarts", text="重啟次數")
-        self.history_tree.heading("category", text="失敗分類")
-        self.history_tree.heading("reason", text="檢查結果")
-        self.history_tree.heading("elapsed", text="時長(秒)")
-        self.history_tree.column("ended_at", width=170, anchor=tk.CENTER)
-        self.history_tree.column("uid", width=120, anchor=tk.CENTER)
-        self.history_tree.column("nickname", width=160)
-        self.history_tree.column("success", width=80, anchor=tk.CENTER)
-        self.history_tree.column("restarts", width=90, anchor=tk.CENTER)
-        self.history_tree.column("category", width=130, anchor=tk.CENTER)
-        self.history_tree.column("reason", width=280)
-        self.history_tree.column("elapsed", width=90, anchor=tk.CENTER)
+        for key, text, width, anchor in (
+            ("nickname", "暱稱", 140, "w"),
+            ("mode", "模式", 80, tk.CENTER),
+            ("result", "結果", 70, tk.CENTER),
+            ("drive", "輸出碟", 100, tk.CENTER),
+            ("advice", "值班建議", 480, "w"),
+            ("ended_at", "結束時間", 160, tk.CENTER),
+        ):
+            self.history_tree.heading(key, text=text)
+            self.history_tree.column(key, width=width, anchor=anchor)
         self.history_tree.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
 
     def build_settings_tab(self):
@@ -534,37 +577,52 @@ class RecorderGui:
 
         title = ttk.Frame(wrap)
         title.pack(fill=tk.X, pady=(0, 8))
-        ttk.Label(title, text="設定頁（config.json）", style="Header.TLabel").pack(side=tk.LEFT)
+        ttk.Label(title, text="設定（config.json）· L1 值班／L2 進階／L3 驗收", style="Header.TLabel").pack(side=tk.LEFT)
         ttk.Button(title, text="重載設定", command=self.reload_settings_from_disk).pack(side=tk.RIGHT, padx=4)
         ttk.Button(title, text="儲存設定", command=self.save_settings_to_disk).pack(side=tk.RIGHT, padx=4)
         ttk.Button(title, text="還原預設", command=self.reset_settings_to_default).pack(side=tk.RIGHT, padx=4)
 
-        recorder_box = ttk.LabelFrame(wrap, text="Recorder 參數", padding=10)
-        recorder_box.pack(fill=tk.X, pady=(0, 10))
-        self.add_setting_row(recorder_box, 0, "stall_seconds", self.cfg_stall_seconds)
-        self.add_setting_row(recorder_box, 1, "max_stall_restarts", self.cfg_max_stall_restarts)
-        self.add_setting_row(recorder_box, 2, "stall_check_after_seconds", self.cfg_stall_check_after)
-        self.add_setting_row(recorder_box, 3, "min_segment_seconds", self.cfg_min_segment_seconds)
-        self.add_setting_row(recorder_box, 4, "fast_retry_limit", self.cfg_fast_retry_limit)
-        self.add_setting_row(recorder_box, 5, "fast_retry_delay_seconds", self.cfg_fast_retry_delay)
-        self.add_setting_row(recorder_box, 6, "backoff_base_seconds", self.cfg_backoff_base)
-        self.add_setting_row(recorder_box, 7, "backoff_max_seconds", self.cfg_backoff_max)
+        l1 = ttk.LabelFrame(wrap, text="L1 值班（輸出路徑／爆碟）", padding=10)
+        l1.pack(fill=tk.X, pady=(0, 10))
+        self.add_setting_row(l1, 0, "output_dir（空＝專案目錄）", self.cfg_output_dir, width=56)
+        self.add_setting_row(l1, 1, "fallback_output_dir", self.cfg_fallback_output_dir, width=56)
+        self.add_setting_row(l1, 2, "disk_min_free_mb", self.cfg_disk_min_free_mb)
+        ttk.Label(
+            l1,
+            text="儲存後寫入 config.json；進行中錄影的路徑／換碟下一場才生效。",
+            style="Sub.TLabel",
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
-        gate_box = ttk.LabelFrame(wrap, text="Alpha 5 Gate 參數", padding=10)
-        gate_box.pack(fill=tk.X)
-        self.add_setting_row(gate_box, 0, "days", self.cfg_gate_days)
-        self.add_setting_row(gate_box, 1, "min_records", self.cfg_gate_min_records)
-        self.add_setting_row(gate_box, 2, "min_success_rate", self.cfg_gate_min_success_rate)
-        self.add_setting_row(gate_box, 3, "max_avg_restarts", self.cfg_gate_max_avg_restarts)
-        self.add_setting_row(gate_box, 4, "max_short_ratio", self.cfg_gate_max_short_ratio)
+        l2 = ttk.LabelFrame(wrap, text="L2 進階（stall／retry）", padding=10)
+        l2.pack(fill=tk.X, pady=(0, 10))
+        self.add_setting_row(l2, 0, "stall_seconds", self.cfg_stall_seconds)
+        self.add_setting_row(l2, 1, "max_stall_restarts", self.cfg_max_stall_restarts)
+        self.add_setting_row(l2, 2, "stall_check_after_seconds", self.cfg_stall_check_after)
+        self.add_setting_row(l2, 3, "min_segment_seconds", self.cfg_min_segment_seconds)
+        self.add_setting_row(l2, 4, "fast_retry_limit", self.cfg_fast_retry_limit)
+        self.add_setting_row(l2, 5, "fast_retry_delay_seconds", self.cfg_fast_retry_delay)
+        self.add_setting_row(l2, 6, "backoff_base_seconds", self.cfg_backoff_base)
+        self.add_setting_row(l2, 7, "backoff_max_seconds", self.cfg_backoff_max)
 
-    def add_setting_row(self, parent, row_idx, label_text, var):
+        l3 = ttk.LabelFrame(wrap, text="L3 驗收（alpha5_gate · 非日常值班）", padding=10)
+        l3.pack(fill=tk.X)
+        self.add_setting_row(l3, 0, "days", self.cfg_gate_days)
+        self.add_setting_row(l3, 1, "min_records", self.cfg_gate_min_records)
+        self.add_setting_row(l3, 2, "min_success_rate", self.cfg_gate_min_success_rate)
+        self.add_setting_row(l3, 3, "max_avg_restarts", self.cfg_gate_max_avg_restarts)
+        self.add_setting_row(l3, 4, "max_short_ratio", self.cfg_gate_max_short_ratio)
+
+    def add_setting_row(self, parent, row_idx, label_text, var, width=24):
         ttk.Label(parent, text=label_text).grid(row=row_idx, column=0, sticky="w", padx=(0, 10), pady=4)
-        ttk.Entry(parent, textvariable=var, width=24).grid(row=row_idx, column=1, sticky="w", pady=4)
+        ttk.Entry(parent, textvariable=var, width=width).grid(row=row_idx, column=1, sticky="w", pady=4)
 
     def load_settings_to_form(self):
         recorder = normalize_recorder_config(self.config_data.get("recorder", {}))
         gate = self.config_data.get("alpha5_gate", {})
+        self.fallback_dir = recorder.get("fallback_output_dir") or r"G:\LangLiveRecorder_Alpha5"
+        self.cfg_output_dir.set(str(recorder.get("output_dir", "") or ""))
+        self.cfg_fallback_output_dir.set(str(self.fallback_dir))
+        self.cfg_disk_min_free_mb.set(str(recorder.get("disk_min_free_mb", 2048)))
         self.cfg_stall_seconds.set(str(recorder["stall_seconds"]))
         self.cfg_max_stall_restarts.set(str(recorder["max_stall_restarts"]))
         self.cfg_stall_check_after.set(str(recorder["stall_check_after_seconds"]))
@@ -601,6 +659,8 @@ class RecorderGui:
         recorder = new_config["recorder"]
         if recorder["backoff_max_seconds"] < recorder["backoff_base_seconds"]:
             return False, "backoff_max_seconds 需大於或等於 backoff_base_seconds"
+        if int(recorder.get("disk_min_free_mb", 0) or 0) < 100:
+            return False, "disk_min_free_mb 需至少 100"
 
         gate = new_config["alpha5_gate"]
         if gate["days"] <= 0:
@@ -616,9 +676,20 @@ class RecorderGui:
         return True, ""
 
     def save_settings_to_disk(self):
+        if not messagebox.askyesno(
+            "確認儲存",
+            "寫入 config.json？\n進行中錄影的路徑／換碟設定將於下一場生效。",
+        ):
+            return
         try:
-            new_config = {
-                "recorder": {
+            base = dict(self.config_data) if isinstance(self.config_data, dict) else {}
+            recorder = dict(normalize_recorder_config(base.get("recorder", {})))
+            recorder.update(
+                {
+                    "output_dir": self.cfg_output_dir.get().strip(),
+                    "fallback_output_dir": self.cfg_fallback_output_dir.get().strip()
+                    or r"G:\LangLiveRecorder_Alpha5",
+                    "disk_min_free_mb": int(self.cfg_disk_min_free_mb.get()),
                     "stall_seconds": int(self.cfg_stall_seconds.get()),
                     "max_stall_restarts": int(self.cfg_max_stall_restarts.get()),
                     "stall_check_after_seconds": int(self.cfg_stall_check_after.get()),
@@ -626,21 +697,22 @@ class RecorderGui:
                     "fast_retry_limit": int(self.cfg_fast_retry_limit.get()),
                     "fast_retry_delay_seconds": int(self.cfg_fast_retry_delay.get()),
                     "backoff_base_seconds": int(self.cfg_backoff_base.get()),
-                    "backoff_max_seconds": int(self.cfg_backoff_max.get())
-                },
-                "alpha5_gate": {
-                    "days": int(self.cfg_gate_days.get()),
-                    "min_records": int(self.cfg_gate_min_records.get()),
-                    "min_success_rate": float(self.cfg_gate_min_success_rate.get()),
-                    "max_avg_restarts": float(self.cfg_gate_max_avg_restarts.get()),
-                    "max_short_ratio": float(self.cfg_gate_max_short_ratio.get())
+                    "backoff_max_seconds": int(self.cfg_backoff_max.get()),
                 }
+            )
+            new_config = dict(base)
+            new_config["recorder"] = normalize_recorder_config(recorder)
+            new_config["alpha5_gate"] = {
+                "days": int(self.cfg_gate_days.get()),
+                "min_records": int(self.cfg_gate_min_records.get()),
+                "min_success_rate": float(self.cfg_gate_min_success_rate.get()),
+                "max_avg_restarts": float(self.cfg_gate_max_avg_restarts.get()),
+                "max_short_ratio": float(self.cfg_gate_max_short_ratio.get()),
             }
         except ValueError:
             messagebox.showerror("錯誤", "設定格式錯誤，請確認數值欄位。")
             return
 
-        new_config["recorder"] = normalize_recorder_config(new_config["recorder"])
         ok, err = self.validate_settings(new_config)
         if not ok:
             messagebox.showerror("錯誤", "設定驗證失敗：{0}".format(err))
@@ -651,19 +723,26 @@ class RecorderGui:
             messagebox.showerror("錯誤", "寫入 config.json 失敗")
             return
         self.config_data = new_config
+        self.fallback_dir = new_config["recorder"].get("fallback_output_dir") or self.fallback_dir
         self.status_var.set("設定已儲存到 config.json")
 
     def start_checker(self):
         try:
-            subprocess.Popen(["cmd.exe", "/c", "start", "", "run.bat"], cwd=CURRENT_PATH, shell=False)
-            self.status_var.set("已送出啟動 Checker 指令")
+            # Do not call run.bat (would spawn another Tk). Checker only.
+            subprocess.Popen(
+                ["cmd.exe", "/c", "start", "A5-CHECKER", "python", "ttp_checker.py", "--interval", "6"],
+                cwd=CURRENT_PATH,
+                shell=False,
+            )
+            self.status_var.set("已送出啟動 Checker 指令（A5-CHECKER）")
         except Exception as e:
             messagebox.showerror("錯誤", "啟動 Checker 失敗: {0}".format(e))
 
     def stop_checker(self):
         try:
-            cmd = 'taskkill /FI "WINDOWTITLE eq TTP Lang Live Checker" /T /F'
-            subprocess.call(cmd, cwd=CURRENT_PATH, shell=True)
+            for title in ("A5-CHECKER", "TTP Lang Live Checker"):
+                cmd = 'taskkill /FI "WINDOWTITLE eq {0}*" /T /F'.format(title)
+                subprocess.call(cmd, cwd=CURRENT_PATH, shell=True)
             self.status_var.set("已送出停止 Checker 指令")
         except Exception as e:
             messagebox.showerror("錯誤", "停止 Checker 失敗: {0}".format(e))
@@ -679,8 +758,10 @@ class RecorderGui:
 
     def start_member_by_uid(self, uid):
         try:
-            subprocess.call(["record.bat", uid], cwd=CURRENT_PATH)
-            self.status_var.set("已送出錄影啟動: {0}".format(uid))
+            m = self.member_map.get(str(uid), {})
+            mode = "audio" if m.get("is_audio") and not m.get("is_live") else "live"
+            subprocess.call(["record.bat", str(uid), mode], cwd=CURRENT_PATH)
+            self.status_var.set("已送出錄影啟動: {0} ({1})".format(uid, mode))
         except Exception as e:
             messagebox.showerror("錯誤", "啟動錄影失敗: {0}".format(e))
 
@@ -695,8 +776,8 @@ class RecorderGui:
 
     def stop_member_by_uid(self, uid):
         try:
-            cmd = 'taskkill /FI "WINDOWTITLE eq TTP {0}" /T /F'.format(uid)
-            subprocess.call(cmd, cwd=CURRENT_PATH, shell=True)
+            # Alpha4-style: taskkill by title (no stop.bat)
+            stop_recording_by_uid(uid, CURRENT_PATH)
             self.status_var.set("已送出停止錄影: {0}".format(uid))
         except Exception as e:
             messagebox.showerror("錯誤", "停止錄影失敗: {0}".format(e))
@@ -734,8 +815,29 @@ class RecorderGui:
         filter_mode = self.filter_var.get()
         self.member_map = {str(m.get("uid", "")): m for m in members_snapshot}
         total_live_count = len([m for m in members_snapshot if m.get("is_live")])
+        total_audio_count = len([m for m in members_snapshot if m.get("is_audio")])
         active_data = load_json(ACTIVE_RECORDINGS_FILE, {})
-        current_live_uids = {str(m.get("uid", "")) for m in members_snapshot if m.get("is_live") and str(m.get("uid", ""))}
+        active_uids = {str(a.get("uid", "")) for a in active_data.values()}
+        history = load_json(RECORDING_HISTORY_FILE, [])
+        history_rev = list(reversed(history[-20:]))
+        fail_uids = recent_fail_uids(history_rev)
+        attention = [h for h in history_rev if is_duty_failure(h)][:8]
+        self.attention_count_var.set(str(len(attention)))
+        self.fallback_count_var.set(
+            str(
+                sum(
+                    1
+                    for a in active_data.values()
+                    if is_fallback_drive(a.get("output_file") or "", self.fallback_dir)
+                )
+            )
+        )
+
+        current_live_uids = {
+            str(m.get("uid", ""))
+            for m in members_snapshot
+            if (m.get("is_live") or m.get("is_audio")) and str(m.get("uid", ""))
+        }
         new_live_alerted = False
 
         if not self._monitor_baseline_done:
@@ -763,10 +865,14 @@ class RecorderGui:
             uid = str(m.get("uid", ""))
             nickname = (m.get("nickname", "") or "-")
             is_live_flag = bool(m.get("is_live"))
-            is_recording = uid in active_data
+            is_audio_flag = bool(m.get("is_audio"))
+            is_onair = is_live_flag or is_audio_flag
+            is_recording = uid in active_uids or ("%s_A" % uid) in active_data
             if keyword and (keyword not in uid.lower()) and (keyword not in nickname.lower()):
                 continue
-            if filter_mode == "開播中" and not is_live_flag:
+            if filter_mode == "值班關注" and not member_is_focus(m, active_data, active_uids, fail_uids):
+                continue
+            if filter_mode == "開播中" and not is_onair:
                 continue
             if filter_mode == "錄影中" and not is_recording:
                 continue
@@ -774,29 +880,25 @@ class RecorderGui:
 
         filtered_members.sort(
             key=lambda mm: (
-                not bool(mm.get("is_live")),
-                not (str(mm.get("uid", "")) in active_data),
+                not (bool(mm.get("is_live")) or bool(mm.get("is_audio"))),
+                not (
+                    str(mm.get("uid", "")) in active_uids
+                    or ("%s_A" % str(mm.get("uid", ""))) in active_data
+                ),
                 (mm.get("nickname", "") or "").lower(),
             )
         )
 
-        live_count = 0
         members_rows = []
         for m in filtered_members:
             uid = str(m.get("uid", ""))
             nickname = m.get("nickname", "") or "-"
-            is_live = "開播中" if m.get("is_live") else "離線"
-            if m.get("is_live"):
-                live_count += 1
-            if uid in active_data:
-                recording = "錄影中"
-            elif m.get("launched_recorder"):
-                recording = "已觸發"
-            else:
-                recording = "-"
+            status = onair_label(m.get("is_live"), m.get("is_audio"), m.get("mode"), m.get("kind"))
+            is_recording = uid in active_uids or ("%s_A" % uid) in active_data
+            recording = recording_state_label(is_recording, bool(m.get("launched_recorder")))
             checker_launch = "是" if m.get("launched_recorder") else "-"
             last_live = m.get("last_live_at", "") or "-"
-            members_rows.append((uid, nickname, is_live, recording, checker_launch, last_live))
+            members_rows.append((uid, nickname, status, recording, checker_launch, last_live))
 
         if members_rows != self.last_members_signature:
             selected = self.member_tree.selection()
@@ -817,65 +919,89 @@ class RecorderGui:
                         break
             self.last_members_signature = members_rows
 
-        live_rows = []
+        # Monitor: active rows
+        mon_active_rows = []
+        for item in active_data.values():
+            out_path = item.get("output_file", "") or ""
+            mon_active_rows.append(
+                (
+                    item.get("nickname", "") or "-",
+                    str(item.get("uid", "")),
+                    onair_label(mode=item.get("mode"), kind=item.get("kind")),
+                    drive_label(out_path, self.fallback_dir),
+                    item.get("started_at", "") or "-",
+                    item.get("restart_count", 0),
+                )
+            )
+        mon_active_rows.sort(key=lambda r: (r[4] or "", r[0].lower()))
+
+        # Monitor: attention
+        attn_rows = []
+        for h in attention:
+            out_path = h.get("output_file", "") or ""
+            attn_rows.append(
+                (
+                    h.get("nickname", "") or h.get("uid", "") or "-",
+                    onair_label(mode=h.get("mode"), kind=h.get("kind")),
+                    drive_label(out_path, self.fallback_dir),
+                    advice_with_category(
+                        h.get("failure_category", ""),
+                        h.get("reason", "") or "",
+                        success=False,
+                    ),
+                    h.get("ended_at", "") or "-",
+                )
+            )
+
+        # Monitor roster uses same filtered list
         roster_rows = []
-        for m in members_snapshot:
+        for m in filtered_members:
             uid = str(m.get("uid", ""))
             if not uid:
                 continue
-            nickname = m.get("nickname", "") or "-"
-            is_live_flag = bool(m.get("is_live"))
-            if uid in active_data:
-                recording = "錄影中"
-            elif m.get("launched_recorder"):
-                recording = "已觸發"
-            else:
-                recording = "-"
-            checker_launch = "是" if m.get("launched_recorder") else "-"
-            last_live = m.get("last_live_at", "") or "-"
-            if is_live_flag:
-                live_rows.append((nickname, uid, recording, checker_launch))
+            is_recording = uid in active_uids or ("%s_A" % uid) in active_data
             roster_rows.append(
                 (
-                    nickname,
+                    m.get("nickname", "") or "-",
                     uid,
-                    "是" if is_live_flag else "否",
-                    recording,
-                    last_live,
+                    onair_label(m.get("is_live"), m.get("is_audio"), m.get("mode"), m.get("kind")),
+                    recording_state_label(is_recording, bool(m.get("launched_recorder"))),
+                    m.get("last_live_at", "") or "-",
                 )
             )
-        live_rows.sort(key=lambda r: (r[2] != "錄影中", r[0].lower()))
-        roster_rows.sort(
-            key=lambda r: (
-                r[2] != "是",
-                r[3] != "錄影中",
-                r[0].lower(),
-            )
-        )
-        monitor_sig = (tuple(live_rows), tuple(roster_rows))
-        if monitor_sig != self.last_monitor_live_signature:
-            for iid in self.monitor_live_tree.get_children():
-                self.monitor_live_tree.delete(iid)
-            for row in live_rows:
-                self.monitor_live_tree.insert("", tk.END, values=row)
-            if not live_rows:
-                self.monitor_live_tree.insert("", tk.END, values=("-", "-", "無", "-"))
+
+        monitor_sig = (tuple(mon_active_rows), tuple(attn_rows), tuple(roster_rows))
+        if monitor_sig != self.last_monitor_signature:
+            for iid in self.monitor_active_tree.get_children():
+                self.monitor_active_tree.delete(iid)
+            for row in mon_active_rows:
+                self.monitor_active_tree.insert("", tk.END, values=row)
+            if not mon_active_rows:
+                self.monitor_active_tree.insert("", tk.END, values=("-", "-", "-", "-", "無錄影中", "-"))
+
+            for iid in self.monitor_attention_tree.get_children():
+                self.monitor_attention_tree.delete(iid)
+            for row in attn_rows:
+                self.monitor_attention_tree.insert("", tk.END, values=row)
+            if not attn_rows:
+                self.monitor_attention_tree.insert("", tk.END, values=("-", "-", "-", "目前無需注意", "-"))
 
             for iid in self.monitor_roster_tree.get_children():
                 self.monitor_roster_tree.delete(iid)
             for row in roster_rows:
                 self.monitor_roster_tree.insert("", tk.END, values=row)
-            self.last_monitor_live_signature = monitor_sig
+            self.last_monitor_signature = monitor_sig
 
         cards_signature = [
             (
                 str(m.get("uid", "")),
                 m.get("nickname", "") or "-",
                 bool(m.get("is_live")),
+                bool(m.get("is_audio")),
                 bool(m.get("launched_recorder")),
                 str(m.get("liveimg_url", "") or ""),
                 str(m.get("avatar_url", "") or ""),
-                str(m.get("uid", "")) in active_data
+                str(m.get("uid", "")) in active_uids,
             )
             for m in filtered_members
         ]
@@ -886,9 +1012,14 @@ class RecorderGui:
         updated_at = checker.get("updated_at", "-")
         chk_interval = checker.get("interval", "-")
         self.live_count_var.set(str(total_live_count))
+        self.audio_count_var.set(str(total_audio_count))
         self.summary_var.set(
-            "最近快照：{0}    Checker 間隔：{1}s    群組：{2}    清單列數：{3}".format(
-                updated_at, chk_interval, checker.get("group", "-"), len(filtered_members)
+            "最近快照：{0}    Checker 間隔：{1}s    群組：{2}    清單列數：{3}（篩選：{4}）".format(
+                updated_at,
+                chk_interval,
+                checker.get("group", "-"),
+                len(filtered_members),
+                filter_mode,
             )
         )
         if not new_live_alerted:
@@ -897,17 +1028,22 @@ class RecorderGui:
     def load_active(self):
         active_data = load_json(ACTIVE_RECORDINGS_FILE, {})
         self.active_count_var.set(str(len(active_data)))
-        rows = [
-            (
-                uid,
-                item.get("nickname", "") or "-",
-                item.get("started_at", "") or "-",
-                item.get("restart_count", 0),
-                item.get("last_failure_reason", "-"),
-                item.get("output_file", "") or "-"
+        rows = []
+        for _key, item in active_data.items():
+            out_path = item.get("output_file", "") or ""
+            uid = str(item.get("uid", "") or _key.split("_")[0])
+            rows.append(
+                (
+                    uid,
+                    item.get("nickname", "") or "-",
+                    onair_label(mode=item.get("mode"), kind=item.get("kind")),
+                    drive_label(out_path, self.fallback_dir),
+                    item.get("started_at", "") or "-",
+                    item.get("restart_count", 0),
+                    item.get("last_failure_reason", "-"),
+                    os.path.basename(out_path) if out_path else "-",
+                )
             )
-            for uid, item in active_data.items()
-        ]
         if rows != self.last_active_signature:
             selected = self.active_tree.selection()
             selected_uid = None
@@ -931,19 +1067,23 @@ class RecorderGui:
         history = load_json(RECORDING_HISTORY_FILE, [])
         recent = list(reversed(history[-200:]))
         self.history_count_var.set(str(len(history)))
-        rows = [
-            (
-                h.get("ended_at", "") or "-",
-                h.get("uid", "") or "-",
-                h.get("nickname", "") or "-",
-                "成功" if h.get("success") else "失敗",
-                h.get("restart_count", 0),
-                h.get("failure_category", "") or "-",
-                h.get("reason", "") or "-",
-                h.get("elapsed_seconds", 0),
+        rows = []
+        for h in recent:
+            out_path = h.get("output_file", "") or ""
+            rows.append(
+                (
+                    h.get("nickname", "") or h.get("uid", "") or "-",
+                    onair_label(mode=h.get("mode"), kind=h.get("kind")),
+                    result_label(is_success_record(h)),
+                    drive_label(out_path, self.fallback_dir),
+                    advice_with_category(
+                        h.get("failure_category", ""),
+                        h.get("reason", "") or "",
+                        success=is_success_record(h),
+                    ),
+                    h.get("ended_at", "") or "-",
+                )
             )
-            for h in recent
-        ]
         if rows != self.last_history_signature:
             for iid in self.history_tree.get_children():
                 self.history_tree.delete(iid)

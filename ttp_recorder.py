@@ -21,14 +21,25 @@ from urllib.parse import urlparse
 from ttp_langLiveRecorder import ttpLangLiveRecorder
 from recorder_core import (
     build_ffmpeg_record_cmd,
+    build_source_ladder,
     check_av_duration_gap_values,
     classify_failure_reason,
+    disk_free_bytes,
+    disk_has_min_free,
     get_retry_delay_seconds,
+    hls_hd_variant_url,
+    is_hls_url,
+    is_source_open_failure,
+    looks_like_disk_full_error,
+    looks_like_source_open_error,
     next_audio_only_probe_streak,
+    next_source_on_open_fail,
     normalize_recorder_config,
+    pick_output_root,
     probe_av_durations,
     probe_av_durations_ffprobe,
     resolve_ffprobe_bin,
+    resolve_output_roots,
 )
 
 sys.stdout.reconfigure(encoding='utf-8')
@@ -47,6 +58,10 @@ STALL_CHECK_AFTER_SECONDS = 30
 MIN_SEGMENT_SECONDS = 120
 FAST_RETRY_LIMIT = 3
 FAST_RETRY_DELAY_SECONDS = 2
+# After ladder exhausted this many open-fail rounds, stop (dead audio m3u8 / EOF).
+MAX_OPEN_FAIL_EXHAUSTED_ROUNDS = 2
+# Peek ffmpeg report for open EOF sooner than full stall grace.
+OPEN_ERROR_CHECK_AFTER_SECONDS = 5
 BACKOFF_BASE_SECONDS = 5
 BACKOFF_MAX_SECONDS = 60
 OUTPUT_MODE = "remux"
@@ -55,6 +70,17 @@ AV_CHECK_INTERVAL_SECONDS = 3
 AUDIO_ONLY_PROBE_FAIL_COUNT = 1
 FFMPEG_LOGLEVEL = "error"
 FFMPEG_RECONNECT = False
+# 5.1: DNS fallback proxy is kept as a file but never used on the main path.
+USE_DNS_FALLBACK_PROXY = False
+OUTPUT_DIR = ""
+FALLBACK_OUTPUT_DIR = r"G:\LangLiveRecorder_Alpha5"
+DISK_MIN_FREE_MB = 2048
+DISK_CHECK_INTERVAL_SECONDS = 15
+PRIMARY_OUTPUT_ROOT = ""
+FALLBACK_OUTPUT_ROOT = ""
+ACTIVE_OUTPUT_ROOT = ""
+DISK_MIN_FREE_BYTES = 2048 * 1024 * 1024
+
 
 langlive_id = "3650734"
 label = "TTP"
@@ -63,6 +89,7 @@ os.chdir(current_path)
 parser = argparse.ArgumentParser()
 parser.add_argument('uid', type=str, help="lang live id")
 parser.add_argument('--label', type=str, help="label", default="TTP")
+parser.add_argument('--mode', type=str, help="live or audio", default="live")
 
 args = parser.parse_args()
 
@@ -70,6 +97,10 @@ args = parser.parse_args()
 
 langlive_id = args.uid
 label = args.label
+RECORD_MODE = "audio" if str(args.mode).lower() == "audio" else "live"
+OUTPUT_KIND = "A" if RECORD_MODE == "audio" else "Y"
+RECORDING_KEY = str(langlive_id) if RECORD_MODE != "audio" else "%s_A" % langlive_id
+WINDOW_TITLE = "A5-AUDIO %s" % langlive_id if RECORD_MODE == "audio" else "A5-LIVE %s" % langlive_id
 
 
 def loadConfig():
@@ -98,6 +129,15 @@ def applyRecorderConfig():
     global AUDIO_ONLY_PROBE_FAIL_COUNT
     global FFMPEG_LOGLEVEL
     global FFMPEG_RECONNECT
+    global USE_DNS_FALLBACK_PROXY
+    global OUTPUT_DIR
+    global FALLBACK_OUTPUT_DIR
+    global DISK_MIN_FREE_MB
+    global DISK_CHECK_INTERVAL_SECONDS
+    global PRIMARY_OUTPUT_ROOT
+    global FALLBACK_OUTPUT_ROOT
+    global ACTIVE_OUTPUT_ROOT
+    global DISK_MIN_FREE_BYTES
 
     cfg = normalize_recorder_config(loadConfig().get("recorder", {}))
     STALL_SECONDS = cfg["stall_seconds"]
@@ -114,6 +154,51 @@ def applyRecorderConfig():
     AUDIO_ONLY_PROBE_FAIL_COUNT = cfg["audio_only_probe_fail_count"]
     FFMPEG_LOGLEVEL = cfg["ffmpeg_loglevel"]
     FFMPEG_RECONNECT = cfg["ffmpeg_reconnect"]
+    # Force-off: config flag is ignored so main path stays direct-connect only.
+    if cfg.get("use_dns_fallback_proxy"):
+        print("** warning: use_dns_fallback_proxy ignored (removed from main path in 5.1)")
+    USE_DNS_FALLBACK_PROXY = False
+    OUTPUT_DIR = cfg.get("output_dir") or ""
+    FALLBACK_OUTPUT_DIR = cfg.get("fallback_output_dir") or r"G:\LangLiveRecorder_Alpha5"
+    DISK_MIN_FREE_MB = cfg.get("disk_min_free_mb", 2048)
+    DISK_CHECK_INTERVAL_SECONDS = cfg.get("disk_check_interval_seconds", 15)
+    DISK_MIN_FREE_BYTES = int(DISK_MIN_FREE_MB) * 1024 * 1024
+    PRIMARY_OUTPUT_ROOT, FALLBACK_OUTPUT_ROOT = resolve_output_roots(
+        OUTPUT_DIR, FALLBACK_OUTPUT_DIR, current_path
+    )
+    ACTIVE_OUTPUT_ROOT, root_kind = pick_output_root(
+        PRIMARY_OUTPUT_ROOT, FALLBACK_OUTPUT_ROOT, DISK_MIN_FREE_BYTES
+    )
+    print("** output primary:", PRIMARY_OUTPUT_ROOT)
+    if FALLBACK_OUTPUT_ROOT:
+        print("** output fallback:", FALLBACK_OUTPUT_ROOT)
+    print("** output active (%s):" % root_kind, ACTIVE_OUTPUT_ROOT)
+    free_b = disk_free_bytes(ACTIVE_OUTPUT_ROOT)
+    if free_b is not None:
+        print("** free on active: %.1f GB" % (free_b / (1024 ** 3)))
+
+
+def _peek_ffmpeg_report_tail(max_chars=2500, extra_paths=None):
+    try:
+        log_dir = os.path.join(current_path, "log")
+        candidates = []
+        if extra_paths:
+            for p in extra_paths:
+                if p and os.path.isfile(p):
+                    candidates.append(p)
+        if os.path.isdir(log_dir):
+            candidates.extend(
+                os.path.join(log_dir, name)
+                for name in os.listdir(log_dir)
+                if name.startswith("ffmpeg-") and name.endswith(".log")
+            )
+        if not candidates:
+            return ""
+        newest = max(candidates, key=lambda p: os.path.getmtime(p))
+        with open(newest, "r", encoding="utf-8", errors="replace") as fp:
+            return fp.read()[-max_chars:]
+    except Exception:
+        return ""
 
 
 def doLiveRecording(live_url, output_file):
@@ -121,25 +206,41 @@ def doLiveRecording(live_url, output_file):
     success = False
     stalled = False
     av_gap_abort = False
+    open_failed = False
+    disk_full_abort = False
+    process = None
+    stderr_fp = None
+    stderr_path = ""
     try:
         ffmpg_bin = os.path.join("./", current_path, "ffmpeg")
+        http_proxy = ""
         cmd = build_ffmpeg_record_cmd(
             ffmpg_bin,
             live_url,
             output_file,
-            OUTPUT_MODE,
+            "copy" if RECORD_MODE == "audio" else OUTPUT_MODE,
             ffmpeg_loglevel=FFMPEG_LOGLEVEL,
             ffmpeg_reconnect=FFMPEG_RECONNECT,
+            http_proxy=http_proxy,
         )
 
-        message = "START@ %s (%s)" % (nickname, langlive_id)
-        print(message)
-        process = subprocess.Popen(cmd)
+        print("START@ %s (%s)" % (nickname, langlive_id))
+        env = os.environ.copy()
+        log_dir = os.path.join(current_path, "log")
+        os.makedirs(log_dir, exist_ok=True)
+        env["FFREPORT"] = "file=log/ffmpeg-%t.log:level=32"
+        # Capture console errors (EOF/open fail) for stall reclassify; still tee via file.
+        stderr_path = os.path.join(log_dir, "ffmpeg-stderr-%s.log" % int(time.time()))
+        stderr_fp = open(
+            stderr_path, "w", encoding="utf-8", errors="replace", buffering=1
+        )
+        process = subprocess.Popen(cmd, env=env, stderr=stderr_fp)
 
         last_size = -1
         last_grow_ts = time.time()
         check_start_ts = time.time()
         last_av_check_ts = 0
+        last_disk_check_ts = 0
         ffprobe_bin = resolve_ffprobe_bin(current_path)
         warned_no_ffprobe = False
         audio_only_probe_streak = 0
@@ -147,6 +248,47 @@ def doLiveRecording(live_url, output_file):
             time.sleep(1)
             size_now = os.path.getsize(output_file) if os.path.exists(output_file) else 0
             now_ts = time.time()
+
+            # Fast path: HLS open EOF / 404 — do not wait full stall window.
+            if (
+                size_now < 1024
+                and now_ts - check_start_ts >= OPEN_ERROR_CHECK_AFTER_SECONDS
+            ):
+                if stderr_fp is not None:
+                    try:
+                        stderr_fp.flush()
+                    except Exception:
+                        pass
+                peek = _peek_ffmpeg_report_tail(extra_paths=[stderr_path])
+                if looks_like_source_open_error(peek):
+                    open_failed = True
+                    print("** source open error (EOF/HTTP), stop waiting for stall")
+                    process.terminate()
+                    try:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                    break
+
+            if now_ts - last_disk_check_ts >= DISK_CHECK_INTERVAL_SECONDS:
+                last_disk_check_ts = now_ts
+                if not disk_has_min_free(output_file, DISK_MIN_FREE_BYTES):
+                    free_b = disk_free_bytes(output_file)
+                    disk_full_abort = True
+                    print(
+                        "** disk low on %s (free=%s MB < %s MB), rotating output..."
+                        % (
+                            os.path.splitdrive(os.path.abspath(output_file))[0] or output_file,
+                            ("?" if free_b is None else int(free_b / (1024 * 1024))),
+                            DISK_MIN_FREE_MB,
+                        )
+                    )
+                    process.terminate()
+                    try:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                    break
 
             if (
                 size_now >= 1024 * 64
@@ -171,7 +313,8 @@ def doLiveRecording(live_url, output_file):
                         probe_error,
                     )
                 if (
-                    ffprobe_bin
+                    RECORD_MODE != "audio"
+                    and ffprobe_bin
                     and audio_only_probe_streak >= AUDIO_ONLY_PROBE_FAIL_COUNT
                 ):
                     av_gap_abort = True
@@ -185,7 +328,7 @@ def doLiveRecording(live_url, output_file):
                     except subprocess.TimeoutExpired:
                         process.kill()
                     break
-                if video_duration is not None and audio_duration is not None and not ok_gap:
+                if RECORD_MODE != "audio" and video_duration is not None and audio_duration is not None and not ok_gap:
                     av_gap_abort = True
                     print(
                         "** AV duration gap %.1fs exceeds %ss, stopping segment..."
@@ -208,8 +351,21 @@ def doLiveRecording(live_url, output_file):
                 continue
 
             if now_ts - last_grow_ts >= STALL_SECONDS:
-                stalled = True
-                print("** stalled for %ss (after %ss grace), restarting recorder..." % (STALL_SECONDS, STALL_CHECK_AFTER_SECONDS))
+                if stderr_fp is not None:
+                    try:
+                        stderr_fp.flush()
+                    except Exception:
+                        pass
+                peek = _peek_ffmpeg_report_tail(extra_paths=[stderr_path])
+                if size_now < 64 * 1024 and looks_like_source_open_error(peek):
+                    open_failed = True
+                    print("** source open error (reclassified from stall)")
+                else:
+                    stalled = True
+                    print(
+                        "** stalled for %ss (after %ss grace), restarting recorder..."
+                        % (STALL_SECONDS, STALL_CHECK_AFTER_SECONDS)
+                    )
                 process.terminate()
                 try:
                     process.wait(timeout=3)
@@ -217,19 +373,58 @@ def doLiveRecording(live_url, output_file):
                     process.kill()
                 break
 
-        if not stalled and not av_gap_abort:
+        if stderr_fp is not None:
+            try:
+                stderr_fp.flush()
+                stderr_fp.close()
+            except Exception:
+                pass
+            stderr_fp = None
+
+        stderr_tail = _peek_ffmpeg_report_tail(max_chars=2000, extra_paths=[stderr_path])
+        size_now = os.path.getsize(output_file) if os.path.exists(output_file) else 0
+
+        # Stall with near-empty file + open EOF in log → open_failed (not mid-stream stall).
+        if stalled and size_now < 64 * 1024 and looks_like_source_open_error(stderr_tail):
+            stalled = False
+            open_failed = True
+            print("** reclassified stall -> source open failure")
+
+        if not stalled and not av_gap_abort and not disk_full_abort:
             success = (process.returncode == 0)
+            elapsed_now = time.time() - tstart
+            if looks_like_disk_full_error(stderr_tail):
+                disk_full_abort = True
+                success = False
+                print("** ffmpeg reported disk full / no space")
+            elif open_failed or is_source_open_failure(process.returncode, elapsed_now, size_now):
+                open_failed = True
+                success = False
+                print(
+                    "** source open failed (rc=%s, size=%s), will retry..."
+                    % (process.returncode, size_now)
+                )
 
     except Exception as e:
         print("An exception occurred", e)
-		
+        if looks_like_disk_full_error(str(e)):
+            disk_full_abort = True
+        else:
+            open_failed = True
+    finally:
+        if stderr_fp is not None:
+            try:
+                stderr_fp.close()
+            except Exception:
+                pass
+
     #calculate elapsed time
     tend = time.time()
     elapsed = tend - tstart
     hms = strftime("%H:%M:%S", gmtime(elapsed))
     message = "END@ %s (%s) -elapsed %s" % (nickname, langlive_id, hms)
     print(message)
-    return success, int(elapsed), stalled, av_gap_abort
+    return success, int(elapsed), stalled, av_gap_abort, open_failed, disk_full_abort
 
 
 def hasAudioPacketsAtStart(output_file, window_seconds):
@@ -321,6 +516,11 @@ def validateRecordingFile(output_file, elapsed_seconds):
         if not has_video and not has_audio and probe_error:
             return False, "ffprobe 檢查失敗", {"has_video": False, "has_audio": False}
 
+        if RECORD_MODE == "audio":
+            if has_audio:
+                return True, "正常(聲播)", {"has_video": False, "has_audio": True}
+            return False, "無音訊串流", {"has_video": False, "has_audio": False}
+
         if has_audio and not has_video:
             return False, "有聲無畫", {"has_video": False, "has_audio": True}
         if not has_video and not has_audio:
@@ -356,18 +556,21 @@ def validateRecordingFile(output_file, elapsed_seconds):
         return False, "檢查例外: {0}".format(e), {"has_video": False, "has_audio": False}
 
 def getHDLiveUrl(url):
-    hd_url = re.sub(r'\/(\d+Y)\/(playlist).m3u8(.*)', r'/\1_s3/\2.m3u8', url)
-    if isM3UFile(hd_url):
-        url = hd_url
+    hd_url = hls_hd_variant_url(url)
+    if hd_url and isM3UFile(hd_url):
+        return hd_url
     return url
 
 def isM3UFile(url):
-    bResult = False
-    response = urllib.request.urlopen(url, timeout=10)
-    content = response.read().decode("UTF-8")
-    if content.find("#EXTM3U") >= 0:
-        bResult = True
-    return bResult
+    try:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        response = urllib.request.urlopen(url, timeout=4, context=ctx)
+        content = response.read().decode("UTF-8", "replace")
+        return "#EXTM3U" in content
+    except Exception:
+        return False
 
 
 def loadCoverCache():
@@ -462,7 +665,7 @@ def saveJsonFile(filename, data):
 
 def markRecordingStatus(uid, status, nickname="", output_file="", avatar_url="", liveimg_url="", restart_count=0, last_failure_reason=""):
     active_data = loadJsonFile(ACTIVE_RECORDINGS_FILE, {})
-    key = str(uid)
+    key = str(RECORDING_KEY)
     if status == "start":
         active_data[key] = {
             "uid": str(uid),
@@ -472,7 +675,9 @@ def markRecordingStatus(uid, status, nickname="", output_file="", avatar_url="",
             "avatar_url": avatar_url,
             "liveimg_url": liveimg_url,
             "restart_count": int(restart_count),
-            "last_failure_reason": last_failure_reason or "-"
+            "last_failure_reason": last_failure_reason or "-",
+            "mode": RECORD_MODE,
+            "kind": OUTPUT_KIND,
         }
     elif status == "end":
         if key in active_data:
@@ -495,35 +700,81 @@ def appendRecordingHistory(uid, nickname, output_file, elapsed_seconds, success,
         "has_audio": bool(stream_info.get("has_audio", False)),
         "stall_seconds": STALL_SECONDS,
         "min_segment_seconds": MIN_SEGMENT_SECONDS,
+        "mode": RECORD_MODE,
+        "kind": OUTPUT_KIND,
         "ended_at": datetime.now().isoformat(timespec="seconds")
     })
     history_data = history_data[-200:]
     saveJsonFile(RECORDING_HISTORY_FILE, history_data)
 
-# start recording only when lock file is not exits
+# Alpha4 foundation: start recording only when lock file is not exists.
+ctypes.windll.kernel32.SetConsoleTitleW(WINDOW_TITLE)
 
-ctypes.windll.kernel32.SetConsoleTitleW("TTP %s" % langlive_id)
+lock_file = None
 
 oRecorder = ttpLangLiveRecorder()
 
 oRecorder.quickedit(0)
 applyRecorderConfig()
 
-live_url, session_id, nickname, avatar_url, liveimg_url = oRecorder.getLiveInfo(langlive_id)
+def refresh_source_info():
+    if RECORD_MODE == "audio":
+        url, sid, nick, avatar = oRecorder.getAudioLiveInfo(langlive_id)
+        return url, sid, nick, avatar, "", ""
+    return oRecorder.getLiveInfo(langlive_id)
 
-if live_url != False and live_url != '':
-    output_file = oRecorder.getOutputFile(langlive_id)
 
-    cover_url = liveimg_url
-    if cover_url == "":
-        cover_url = avatar_url
-    saveLiveCoverImage(cover_url, os.path.splitext(output_file)[0])
+def create_lock(session_id):
+    """Alpha4 / LangAudioRecorder_v1: write {uid}_{session}.lock; refuse if already present."""
+    global lock_file
+    path = oRecorder.getLockFile(langlive_id, session_id)
+    if os.path.exists(path):
+        print("[lock] already exists, skip second recorder:", os.path.basename(path))
+        return False
+    try:
+        # O_EXCL: Alpha5 hardening for dual-checker race (Audio used plain open).
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        try:
+            os.write(
+                fd,
+                ("%s %s\n" % (langlive_id, datetime.now().isoformat(timespec="seconds"))).encode("utf-8"),
+            )
+        finally:
+            os.close(fd)
+        lock_file = path
+        print("[lock] created", os.path.basename(lock_file))
+        return True
+    except FileExistsError:
+        print("[lock] race lost, skip second recorder:", os.path.basename(path))
+        return False
+    except Exception as e:
+        print("[lock] create_failed", e)
+        return False
 
-    # remove queryString to get 720p video
-    live_hd_url = getHDLiveUrl(live_url)
-    if live_hd_url != live_url:
-        live_url = live_hd_url
-        print('** upgrade to HD', live_hd_url)
+
+def remove_lock():
+    global lock_file
+    if lock_file and os.path.exists(lock_file):
+        try:
+            os.remove(lock_file)
+            print("[lock] removed", os.path.basename(lock_file))
+        except Exception as e:
+            print("[lock] remove_failed", e)
+    lock_file = None
+
+
+try:
+  if RECORD_MODE == "audio":
+    live_url, session_id, nickname, avatar_url = oRecorder.getAudioLiveInfo(langlive_id)
+    liveimg_url, flv_url = "", ""
+  else:
+    live_url, session_id, nickname, avatar_url, liveimg_url, flv_url = oRecorder.getLiveInfo(langlive_id)
+
+  if live_url != False and live_url != '':
+    if not create_lock(session_id):
+        sys.exit(0)
+
+    output_file = oRecorder.getOutputFile(langlive_id, kind=OUTPUT_KIND, output_dir=ACTIVE_OUTPUT_ROOT)
 
     total_elapsed = 0
     final_success = False
@@ -535,7 +786,10 @@ if live_url != False and live_url != '':
     current_nickname = nickname
     current_avatar_url = avatar_url
     current_liveimg_url = liveimg_url
+    disk_switched = False
 
+    # Mark active immediately so checker will not launch a second window
+    # while cover download / HD probe is still running.
     markRecordingStatus(
         langlive_id,
         "start",
@@ -546,9 +800,32 @@ if live_url != False and live_url != '':
         restart_count=restart_count,
         last_failure_reason=verify_reason
     )
+
+    cover_url = liveimg_url
+    if cover_url == "":
+        cover_url = avatar_url
+    saveLiveCoverImage(cover_url, os.path.splitext(output_file)[0])
+
+    orig_hls = live_url if is_hls_url(live_url) else ""
+    hd_url = ""
+    if RECORD_MODE != "audio" and orig_hls:
+        hd_url = getHDLiveUrl(orig_hls)
+    if hd_url and hd_url != orig_hls:
+        print("** start with HD", hd_url)
+    source_ladder = build_source_ladder(orig_hls or live_url, flv_url, hd_url if hd_url != orig_hls else "")
+    if source_ladder:
+        live_url = source_ladder[0][1]
+        print("** source ladder:", ", ".join("%s=%s" % (kind, url) for kind, url in source_ladder))
+
+    open_fail_exhausted_rounds = 0
     try:
         while restart_count <= MAX_STALL_RESTARTS:
-            success, elapsed_seconds, stalled, av_gap_abort = doLiveRecording(live_url, current_output_file)
+            source_kind = "FLV" if (not is_hls_url(live_url)) else ("HLS-HD" if "_s3/" in live_url else "HLS")
+            print("** source:", source_kind, live_url)
+            print("** writing to:", current_output_file)
+            success, elapsed_seconds, stalled, av_gap_abort, open_failed, disk_full_abort = doLiveRecording(
+                live_url, current_output_file
+            )
             total_elapsed += elapsed_seconds
 
             verify_success, verify_reason, stream_info = validateRecordingFile(current_output_file, elapsed_seconds)
@@ -556,10 +833,65 @@ if live_url != False and live_url != '':
                 final_success = True
                 break
 
-            last_failure_category = classify_failure_reason(verify_reason, stalled=stalled)
-            should_restart = stalled or av_gap_abort
+            if disk_full_abort:
+                verify_reason = "磁碟空間不足，嘗試換碟續錄"
+                last_failure_category = "disk_full"
+                # Keep a playable finished segment as a successful partial history row.
+                if verify_success:
+                    appendRecordingHistory(
+                        langlive_id,
+                        current_nickname,
+                        current_output_file,
+                        elapsed_seconds,
+                        True,
+                        "磁碟切換前段落完成",
+                        stream_info,
+                        restart_count,
+                        "disk_switch",
+                    )
+                    final_success = True
 
-            # 非卡住 / 聲畫異常類型（如來源結束）不做循環重啟
+                can_switch = bool(FALLBACK_OUTPUT_ROOT) and (
+                    os.path.abspath(ACTIVE_OUTPUT_ROOT) != os.path.abspath(FALLBACK_OUTPUT_ROOT)
+                )
+                if can_switch and disk_has_min_free(FALLBACK_OUTPUT_ROOT, DISK_MIN_FREE_BYTES):
+                    ACTIVE_OUTPUT_ROOT = FALLBACK_OUTPUT_ROOT
+                    disk_switched = True
+                    print("** switched output root ->", ACTIVE_OUTPUT_ROOT)
+                    restart_count += 1
+                    if restart_count > MAX_STALL_RESTARTS:
+                        verify_reason = "卡住重啟次數超過上限"
+                        last_failure_category = "restart_limit"
+                        break
+                    current_output_file = oRecorder.getOutputFile(
+                        langlive_id, kind=OUTPUT_KIND, output_dir=ACTIVE_OUTPUT_ROOT
+                    )
+                    if os.path.exists(current_output_file):
+                        base, ext = os.path.splitext(current_output_file)
+                        current_output_file = "{0}_r{1}{2}".format(base, restart_count, ext)
+                    print("** new output file after disk switch:", current_output_file)
+                    markRecordingStatus(
+                        langlive_id,
+                        "start",
+                        current_nickname,
+                        current_output_file,
+                        current_avatar_url,
+                        current_liveimg_url,
+                        restart_count=restart_count,
+                        last_failure_reason=verify_reason,
+                    )
+                    time.sleep(1)
+                    continue
+
+                verify_reason = "磁碟空間不足（含備援碟無法續寫）"
+                last_failure_category = "disk_full"
+                break
+
+            if open_failed:
+                verify_reason = "來源開啟失敗（連線/DNS）"
+            last_failure_category = classify_failure_reason(verify_reason, stalled=stalled)
+            should_restart = stalled or av_gap_abort or open_failed
+
             if not should_restart:
                 break
 
@@ -570,31 +902,83 @@ if live_url != False and live_url != '':
                 break
 
             print("** restart attempt #%s" % restart_count)
-            retry_delay = get_retry_delay_seconds(
-                restart_count,
-                FAST_RETRY_LIMIT,
-                FAST_RETRY_DELAY_SECONDS,
-                BACKOFF_BASE_SECONDS,
-                BACKOFF_MAX_SECONDS,
-            )
+            retry_delay = FAST_RETRY_DELAY_SECONDS
+            if open_failed:
+                next_kind, next_url = next_source_on_open_fail(live_url, source_ladder)
+                if next_url:
+                    print("** fallback %s -> %s %s" % (source_kind, next_kind, next_url))
+                    live_url = next_url
+                else:
+                    open_fail_exhausted_rounds += 1
+                    retry_delay = get_retry_delay_seconds(
+                        restart_count,
+                        FAST_RETRY_LIMIT,
+                        FAST_RETRY_DELAY_SECONDS,
+                        BACKOFF_BASE_SECONDS,
+                        BACKOFF_MAX_SECONDS,
+                    )
+                    live_url_retry, session_id_retry, nickname_retry, avatar_retry, liveimg_retry, flv_retry = (
+                        refresh_source_info()
+                    )
+                    if live_url_retry == False or live_url_retry == "":
+                        verify_reason = "重啟時直播已結束"
+                        last_failure_category = "live_ended"
+                        break
+                    # Dead CDN while API still "live" (common on audio HLS EOF).
+                    if open_fail_exhausted_rounds >= MAX_OPEN_FAIL_EXHAUSTED_ROUNDS:
+                        print(
+                            "** open fail exhausted %s rounds, stop (treat as live ended)"
+                            % open_fail_exhausted_rounds
+                        )
+                        verify_reason = "來源持續無法開啟（串流可能已結束）"
+                        last_failure_category = "live_ended"
+                        break
+                    flv_url = flv_retry or flv_url
+                    orig_hls = live_url_retry if is_hls_url(live_url_retry) else orig_hls
+                    hd_url = getHDLiveUrl(orig_hls) if orig_hls else hd_url
+                    source_ladder = build_source_ladder(
+                        orig_hls or live_url_retry, flv_url, hd_url if hd_url != orig_hls else ""
+                    )
+                    live_url = source_ladder[0][1] if source_ladder else live_url_retry
+                    current_nickname = nickname_retry or current_nickname
+                    current_avatar_url = avatar_retry
+                    current_liveimg_url = liveimg_retry
+            else:
+                open_fail_exhausted_rounds = 0
+                # stall / AV abort: keep the working source, only refresh metadata
+                retry_delay = get_retry_delay_seconds(
+                    restart_count,
+                    FAST_RETRY_LIMIT,
+                    FAST_RETRY_DELAY_SECONDS,
+                    BACKOFF_BASE_SECONDS,
+                    BACKOFF_MAX_SECONDS,
+                )
+                live_url_retry, session_id_retry, nickname_retry, avatar_retry, liveimg_retry, flv_retry = (
+                    refresh_source_info()
+                )
+                if live_url_retry == False or live_url_retry == "":
+                    verify_reason = "重啟時直播已結束"
+                    last_failure_category = "live_ended"
+                    break
+                flv_url = flv_retry or flv_url
+                current_nickname = nickname_retry or current_nickname
+                current_avatar_url = avatar_retry
+                current_liveimg_url = liveimg_retry
+
             print("** retry delay: %ss" % retry_delay)
             time.sleep(retry_delay)
-            live_url_retry, session_id_retry, nickname_retry, avatar_retry, liveimg_retry = oRecorder.getLiveInfo(langlive_id)
-            if live_url_retry == False or live_url_retry == "":
-                verify_reason = "重啟時直播已結束"
-                last_failure_category = "live_ended"
-                break
 
-            live_url = getHDLiveUrl(live_url_retry)
-            # stall 重啟一律新檔名，避免 -y 覆寫造成時間軸錯亂（畫面加速/無聲）
-            current_output_file = oRecorder.getOutputFile(langlive_id)
+            # Re-pick root in case primary recovered or fallback is preferred.
+            ACTIVE_OUTPUT_ROOT, _kind = pick_output_root(
+                PRIMARY_OUTPUT_ROOT, FALLBACK_OUTPUT_ROOT, DISK_MIN_FREE_BYTES
+            )
+            current_output_file = oRecorder.getOutputFile(
+                langlive_id, kind=OUTPUT_KIND, output_dir=ACTIVE_OUTPUT_ROOT
+            )
             if os.path.exists(current_output_file):
                 base, ext = os.path.splitext(current_output_file)
                 current_output_file = "{0}_r{1}{2}".format(base, restart_count, ext)
-            print("** new output file: %s" % os.path.basename(current_output_file))
-            current_nickname = nickname_retry or current_nickname
-            current_avatar_url = avatar_retry
-            current_liveimg_url = liveimg_retry
+            print("** new output file: %s" % current_output_file)
             markRecordingStatus(
                 langlive_id,
                 "start",
@@ -609,8 +993,15 @@ if live_url != False and live_url != '':
         markRecordingStatus(langlive_id, "end")
 
     print("** record validation:", verify_reason)
-    if final_success:
-        last_failure_category = "none"
+    # Normal end of stream is success, not failure (duty / gate).
+    if last_failure_category == "live_ended":
+        final_success = True
+        if not verify_reason or verify_reason in ("錄影未完成", "-"):
+            verify_reason = "直播已結束"
+    elif final_success:
+        last_failure_category = "none" if not disk_switched else "disk_switch"
+    if disk_switched and final_success and verify_reason == "錄影未完成":
+        verify_reason = "已換碟續錄完成"
     appendRecordingHistory(
         langlive_id,
         current_nickname,
@@ -622,4 +1013,5 @@ if live_url != False and live_url != '':
         restart_count,
         last_failure_category
     )
-	
+finally:
+    remove_lock()

@@ -23,6 +23,11 @@ DEFAULT_RECORDER_CONFIG = {
     "audio_only_probe_fail_count": 1,
     "ffmpeg_loglevel": "error",
     "ffmpeg_reconnect": False,
+    "use_dns_fallback_proxy": False,
+    "output_dir": "",
+    "fallback_output_dir": r"G:\LangLiveRecorder_Alpha5",
+    "disk_min_free_mb": 2048,
+    "disk_check_interval_seconds": 15,
 }
 
 OUTPUT_MODES = ("copy", "remux")
@@ -33,7 +38,11 @@ FFMPEG_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/54.0.2840.99 Safari/537.36"
 )
-FFMPEG_HEADERS = "Cookie: licenseUID=eF9e9f798fedD28ee49Df472DE957B"
+FFMPEG_HEADERS = (
+    "Referer: https://www.lang.live/\r\n"
+    "Origin: https://www.lang.live\r\n"
+    "Cookie: licenseUID=eF9e9f798fedD28ee49Df472DE957B"
+)
 
 
 def _to_int(value, default):
@@ -52,7 +61,14 @@ def normalize_recorder_config(raw_cfg):
     source = raw_cfg or {}
     output_mode = source.get("output_mode", cfg["output_mode"])
     for key, default in DEFAULT_RECORDER_CONFIG.items():
-        if key in ("output_mode", "ffmpeg_loglevel", "ffmpeg_reconnect"):
+        if key in (
+            "output_mode",
+            "ffmpeg_loglevel",
+            "ffmpeg_reconnect",
+            "use_dns_fallback_proxy",
+            "output_dir",
+            "fallback_output_dir",
+        ):
             continue
         cfg[key] = _to_int(source.get(key, default), default)
 
@@ -92,6 +108,26 @@ def normalize_recorder_config(raw_cfg):
     cfg["ffmpeg_reconnect"] = normalize_ffmpeg_reconnect(
         source.get("ffmpeg_reconnect", cfg["ffmpeg_reconnect"])
     )
+    cfg["use_dns_fallback_proxy"] = normalize_ffmpeg_reconnect(
+        source.get("use_dns_fallback_proxy", cfg["use_dns_fallback_proxy"])
+    )
+    cfg["output_dir"] = str(source.get("output_dir", cfg["output_dir"]) or "").strip()
+    cfg["fallback_output_dir"] = str(
+        source.get("fallback_output_dir", cfg["fallback_output_dir"]) or ""
+    ).strip()
+    cfg["disk_min_free_mb"] = clamp(
+        _to_int(source.get("disk_min_free_mb", cfg["disk_min_free_mb"]), cfg["disk_min_free_mb"]),
+        100,
+        1024 * 1024,
+    )
+    cfg["disk_check_interval_seconds"] = clamp(
+        _to_int(
+            source.get("disk_check_interval_seconds", cfg["disk_check_interval_seconds"]),
+            cfg["disk_check_interval_seconds"],
+        ),
+        5,
+        600,
+    )
     return cfg
 
 
@@ -116,6 +152,55 @@ def normalize_output_mode(value):
     return mode
 
 
+def is_hls_url(url):
+    text = str(url or "").lower()
+    return ".m3u8" in text or "playlist.m3u8" in text
+
+
+def is_flv_url(url):
+    text = str(url or "").lower()
+    return text.endswith(".flv") or ".flv?" in text
+
+
+def hls_hd_variant_url(url):
+    text = str(url or "")
+    if not is_hls_url(text):
+        return ""
+    hd_url = re.sub(r"/(\d+Y)/(playlist)\.m3u8(.*)", r"/\1_s3/\2.m3u8", text)
+    if hd_url == text:
+        return ""
+    return hd_url
+
+
+def build_source_ladder(hls_url, flv_url="", hd_url=""):
+    """Prefer HD playlist, then original HLS, then FLV."""
+    ladder = []
+    seen = set()
+
+    def add(kind, url):
+        item = str(url or "").strip()
+        if not item or item in seen:
+            return
+        seen.add(item)
+        ladder.append((kind, item))
+
+    add("hls_hd", hd_url)
+    add("hls", hls_url)
+    add("flv", flv_url)
+    return ladder
+
+
+def next_source_on_open_fail(current_url, ladder):
+    urls = [item[1] for item in ladder]
+    try:
+        index = urls.index(current_url)
+    except ValueError:
+        return ladder[0] if ladder else (None, None)
+    if index + 1 < len(ladder):
+        return ladder[index + 1]
+    return (None, None)
+
+
 def build_ffmpeg_record_cmd(
     ffmpeg_bin,
     live_url,
@@ -123,14 +208,17 @@ def build_ffmpeg_record_cmd(
     output_mode="remux",
     ffmpeg_loglevel="error",
     ffmpeg_reconnect=False,
+    http_proxy="",
 ):
     mode = normalize_output_mode(output_mode)
     loglevel = normalize_ffmpeg_loglevel(ffmpeg_loglevel)
     cmd = [ffmpeg_bin]
     if mode == "remux":
         cmd.extend(["-fflags", "+genpts+discardcorrupt"])
+    # HLS-only demuxer option; invalid for FLV/other inputs.
+    if is_hls_url(live_url):
+        cmd.extend(["-m3u8_hold_counters", "100"])
     cmd.extend([
-        "-m3u8_hold_counters", "100",
         "-hide_banner",
         "-loglevel", loglevel,
         "-stats",
@@ -142,6 +230,8 @@ def build_ffmpeg_record_cmd(
             "-reconnect_streamed", "1",
             "-reconnect_delay_max", "5",
         ])
+    if http_proxy:
+        cmd.extend(["-http_proxy", str(http_proxy)])
     cmd.extend([
         "-user_agent", FFMPEG_USER_AGENT,
         "-headers", FFMPEG_HEADERS,
@@ -155,8 +245,84 @@ def build_ffmpeg_record_cmd(
             "-map", "0:v:0?",
             "-map", "0:a:0?",
         ])
-    cmd.extend(["-c", "copy", "-y", "-report", output_file])
+    cmd.extend(["-c", "copy", "-y", output_file])
     return cmd
+
+
+# Categories that mean a normal / expected end — not OPS failures.
+NON_FAILURE_CATEGORIES = frozenset({"none", "live_ended", "disk_switch"})
+
+def is_success_record(record):
+    """Treat live_ended (and marked success) as successful for UI / gate."""
+    if not isinstance(record, dict):
+        return False
+    if record.get("success") is True:
+        return True
+    cat = str(record.get("failure_category", "") or "").strip().lower()
+    return cat in ("live_ended",)
+
+
+def normalize_audio_record_engine(value):
+    """audio launch path: bypass (loopback/dshow) or hls (ttp_recorder)."""
+    text = str(value or "bypass").strip().lower()
+    if text in ("hls", "ffmpeg", "recorder", "stream"):
+        return "hls"
+    return "bypass"
+
+
+def stop_recording_by_uid(uid, project_dir=None):
+    """
+    Alpha4-style stop: taskkill by window title (no stop.bat).
+    Alpha5 titles: A5-LIVE / A5-AUDIO / A5-BYPASS (+ optional BAK).
+    Also clears active_recordings keys and {uid}_*.lock so the same session can relaunch.
+    """
+    uid = str(uid).strip()
+    if not uid:
+        return False
+    root = project_dir or os.getcwd()
+    titles = (
+        "A5-LIVE {0}".format(uid),
+        "A5-AUDIO {0}".format(uid),
+        "A5-BYPASS {0}".format(uid),
+        "A5-BAK-Y {0}".format(uid),
+        "A5-BAK-A {0}".format(uid),
+        "TTP {0}".format(uid),  # legacy Alpha4
+    )
+    for title in titles:
+        try:
+            subprocess.call(
+                'taskkill /FI "WINDOWTITLE eq {0}" /T /F'.format(title),
+                cwd=root,
+                shell=True,
+            )
+        except Exception:
+            pass
+    # Drop active markers
+    active_path = os.path.join(root, "data", "active_recordings.json")
+    try:
+        if os.path.exists(active_path):
+            with open(active_path, "r", encoding="utf-8") as f:
+                active = json.load(f)
+            if isinstance(active, dict):
+                for key in list(active.keys()):
+                    if key == uid or key.startswith(uid + "_"):
+                        del active[key]
+                with open(active_path, "w", encoding="utf-8") as f:
+                    json.dump(active, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+    # Drop Alpha4-style session locks for this room
+    try:
+        prefix = uid + "_"
+        for name in os.listdir(root):
+            if name.startswith(prefix) and name.endswith(".lock"):
+                try:
+                    os.remove(os.path.join(root, name))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return True
 
 
 def classify_failure_reason(reason_text, stalled=False):
@@ -166,6 +332,8 @@ def classify_failure_reason(reason_text, stalled=False):
         return "network_stall"
     if "直播已結束" in reason:
         return "live_ended"
+    if "來源開啟失敗" in reason or "connection" in text or "-138" in text:
+        return "source_open_failed"
     if "404" in text or "not found" in text:
         return "source_404"
     if "開頭無音訊" in reason or "無音訊串流" in reason:
@@ -174,11 +342,44 @@ def classify_failure_reason(reason_text, stalled=False):
         return "video_missing"
     if "聲畫時長差異" in reason:
         return "av_duration_mismatch"
+    if "磁碟" in reason or "no space" in text or "enospc" in text or "disk" in text:
+        return "disk_full"
     if "輸出檔案過小" in reason or "找不到輸出檔案" in reason:
         return "output_small_or_missing"
     if "ffprobe" in reason:
         return "probe_failed"
     return "other"
+
+
+def is_source_open_failure(returncode, elapsed_seconds, output_size, max_elapsed_seconds=45, min_ok_bytes=64 * 1024):
+    """ffmpeg exits quickly with no/tiny output → treat as restartable open/network failure."""
+    if returncode is None or int(returncode) == 0:
+        return False
+    if int(elapsed_seconds) > int(max_elapsed_seconds):
+        return False
+    return int(output_size or 0) < int(min_ok_bytes)
+
+
+def looks_like_source_open_error(stderr_text):
+    """ffmpeg HLS/HTTP open failures (EOF/404/…) — not a mid-stream stall."""
+    text = (stderr_text or "").lower()
+    if not text:
+        return False
+    markers = (
+        "error opening input",
+        "error opening input file",
+        "error opening input files",
+        "end of file",
+        "server returned 404",
+        "server returned 403",
+        "http error 404",
+        "http error 403",
+        "404 not found",
+        "failed to open",
+        "invalid data found when processing input",
+        "input/output error",
+    )
+    return any(m in text for m in markers)
 
 
 def get_retry_delay_seconds(restart_count, fast_retry_limit, fast_retry_delay_seconds, backoff_base_seconds, backoff_max_seconds):
@@ -240,6 +441,76 @@ def next_audio_only_probe_streak(streak, video_duration, audio_duration, probe_e
     if is_audio_only_partial_probe(video_duration, audio_duration, probe_error):
         return streak + 1
     return 0
+
+
+def disk_free_bytes(path):
+    """Return free bytes for the drive/volume containing path, or None on error."""
+    try:
+        import shutil
+
+        target = path or os.getcwd()
+        # disk_usage needs an existing path on Windows; walk up if needed.
+        probe = os.path.abspath(target)
+        while probe and not os.path.exists(probe):
+            parent = os.path.dirname(probe)
+            if parent == probe:
+                break
+            probe = parent
+        if not probe or not os.path.exists(probe):
+            probe = os.path.abspath(os.sep)
+        return int(shutil.disk_usage(probe).free)
+    except Exception:
+        return None
+
+
+def disk_has_min_free(path, min_free_bytes):
+    free = disk_free_bytes(path)
+    if free is None:
+        return True  # unknown: do not block recording
+    return free >= int(min_free_bytes)
+
+
+def ensure_dir(path):
+    path = os.path.abspath(path)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def resolve_output_roots(primary_dir, fallback_dir, default_primary):
+    primary = (primary_dir or "").strip() or default_primary
+    fallback = (fallback_dir or "").strip()
+    primary = ensure_dir(primary)
+    if fallback:
+        try:
+            fallback = ensure_dir(fallback)
+        except Exception:
+            fallback = ""
+    return primary, fallback
+
+
+def pick_output_root(primary, fallback, min_free_bytes):
+    """Prefer primary when space is OK; otherwise fallback if usable."""
+    if disk_has_min_free(primary, min_free_bytes):
+        return primary, "primary"
+    if fallback and os.path.abspath(fallback) != os.path.abspath(primary):
+        if disk_has_min_free(fallback, min_free_bytes):
+            return fallback, "fallback"
+    # Last resort: still use primary (may fail soon) so caller can surface errors.
+    return primary, "primary_low"
+
+
+def looks_like_disk_full_error(text):
+    blob = (text or "").lower()
+    needles = (
+        "no space left",
+        "enospc",
+        "not enough space",
+        "disk full",
+        "there is not enough space",
+        "空間不足",
+        "磁碟空間",
+    )
+    return any(n in blob for n in needles)
 
 
 def resolve_ffprobe_bin(base_path):

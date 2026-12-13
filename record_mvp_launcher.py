@@ -194,7 +194,7 @@ class RecordMvpLauncher:
 
     def _load_room_info(self, uid):
         try:
-            live_url, _session_id, nickname, _avatar_url, _liveimg_url = self.recorder_api.getLiveInfo(uid)
+            live_url, _session_id, nickname, _avatar_url, _liveimg_url, _flv_url = self.recorder_api.getLiveInfo(uid)
             self.name_var.set(nickname or self.uid_to_name.get(uid, "-"))
             self.room_var.set("{0} ({1})".format(nickname or "-", uid))
             if live_url:

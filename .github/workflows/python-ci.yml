@@ -5,6 +5,7 @@ on:
     branches:
       - master
       - alpha5-dev
+      - alpha6-dev
   pull_request:
     branches:
       - master
@@ -28,7 +29,7 @@ jobs:
 
       - name: Python syntax check
         run: |
-          python -m py_compile ttp_checker.py ttp_recorder.py ttp_langLiveRecorder.py dashboard.py tkinter_dashboard.py alpha5_gate.py recorder_core.py monthly_quality_report.py
+          python -m py_compile ttp_checker.py ttp_recorder.py ttp_langLiveRecorder.py dashboard.py tkinter_dashboard.py pyside_dashboard.py ffmpeg_updater.py packet_sanitizer.py alpha5_gate.py recorder_core.py monthly_quality_report.py
 
       - name: Alpha 5 gate smoke test
         run: |

@@ -49,9 +49,17 @@ def result_label(success):
 
 def output_drive(path):
     """Return drive root like 'E:\\' or 'G:\\', or '-'."""
+    import ntpath
+
     text = (path or "").strip()
     if not text:
         return "-"
+    if len(text) >= 2 and text[1] == ":" and text[0].isalpha():
+        drive, _tail = ntpath.splitdrive(text)
+        if drive:
+            return drive + "\\"
+    if text.startswith("\\\\"):
+        return "網路路徑"
     abs_path = os.path.abspath(text)
     drive, _tail = os.path.splitdrive(abs_path)
     if drive:

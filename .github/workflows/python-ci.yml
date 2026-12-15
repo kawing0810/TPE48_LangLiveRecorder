@@ -4,8 +4,7 @@ on:
   push:
     branches:
       - master
-      - alpha5-dev
-      - alpha6-dev
+      - alpha7-dev
   pull_request:
     branches:
       - master
@@ -22,19 +21,10 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install pillow
-
       - name: Python syntax check
         run: |
-          python -m py_compile ttp_checker.py ttp_recorder.py ttp_langLiveRecorder.py dashboard.py tkinter_dashboard.py pyside_dashboard.py ffmpeg_updater.py packet_sanitizer.py alpha5_gate.py recorder_core.py monthly_quality_report.py
-
-      - name: Alpha 5 gate smoke test
-        run: |
-          python alpha5_gate.py --days 1 --min-records 1 --min-success-rate 0 --max-avg-restarts 999 || true
+          python -m py_compile run_alpha7.py app/core/config.py app/core/database.py app/core/langlive_api.py app/core/status_copy.py app/recorder/ffmpeg_cmd.py app/recorder/worker.py app/recorder/manager.py app/checker/poller.py app/tools/ffmpeg_updater.py app/tools/packet_sanitizer.py app/ui/theme.py app/ui/tray.py app/ui/recorder_window.py app/ui/main_window.py
 
       - name: Unit tests
         run: |
-          python -m unittest discover -s tests -p "test_*.py"
+          python -m unittest discover -s tests -p "test_*.py" -v

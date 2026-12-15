@@ -1,5 +1,7 @@
 {
   "recorder": {
+    "poll_interval_seconds": 6,
+    "minimize_to_tray": true,
     "stall_seconds": 15,
     "max_stall_restarts": 20,
     "stall_check_after_seconds": 5,
@@ -17,13 +19,14 @@
     "ffmpeg_loglevel": "error",
     "ffmpeg_reconnect": false,
     "use_dns_fallback_proxy": false,
-    "output_dir": "",
+    "output_dir": "recordings",
     "fallback_output_dir": "G:\\LangLiveRecorder_Alpha5",
     "disk_min_free_mb": 2048,
-    "disk_check_interval_seconds": 15,
-    "bypass_engine": "loopback",
-    "bypass_audio_device": "",
-    "audio_record_engine": "bypass"
+    "disk_check_interval_seconds": 15
+  },
+  "ui": {
+    "dark_mode": false,
+    "font_size": 13
   },
   "alpha5_gate": {
     "days": 3,

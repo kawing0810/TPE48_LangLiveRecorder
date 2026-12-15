@@ -4,6 +4,9 @@ __pycache__/
 
 # Local runtime state
 data/*.json
+data/*.db*
+data/liveimg_cache/
+recordings/
 dashboard_state.json
 active_recordings.json
 recording_history.json

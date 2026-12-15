@@ -1,0 +1,136 @@
+import os
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from app.checker.poller import LivePoller
+from app.core.database import RecorderDatabase
+from app.core.langlive_api import StreamInfo
+from app.recorder.manager import RecorderManager
+
+
+class _FakeApi:
+    def __init__(self, live_map):
+        self.live_map = live_map
+
+    def get_live_info(self, uid):
+        return self.live_map.get(str(uid), StreamInfo(uid=str(uid), is_live=False))
+
+
+class PollerAndManagerTests(unittest.TestCase):
+    def test_poller_respects_auto_record_and_launches_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = RecorderDatabase(os.path.join(tmp, "recorder.db"))
+            db.upsert_member("100", "A", "akb48ttp", auto_record=1)
+            db.upsert_member("200", "B", "other", auto_record=0)
+
+            api = _FakeApi({
+                "100": StreamInfo(uid="100", is_live=True, live_url="https://ex/100.m3u8", nickname="A"),
+                "200": StreamInfo(uid="200", is_live=True, live_url="https://ex/200.m3u8", nickname="B"),
+            })
+            mgr = RecorderManager(tmp, lambda: {"output_dir": "recordings", "fallback_output_dir": "", "disk_min_free_mb": 256}, api, db)
+            poller = LivePoller(db, api, mgr, max_workers=4)
+
+            with patch.object(mgr, "start_recording", return_value=True) as mock_start:
+                snap = poller.poll_once("all")
+                self.assertEqual(len(snap["members"]), 2)
+                mock_start.assert_called_once()
+                self.assertEqual(mock_start.call_args[0][0], "100")
+
+    def test_manager_idle_and_duplicate_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = RecorderDatabase(os.path.join(tmp, "recorder.db"))
+            api = _FakeApi({})
+            mgr = RecorderManager(tmp, lambda: {"output_dir": "recordings", "fallback_output_dir": "", "disk_min_free_mb": 256, "max_stall_restarts": 0}, api, db)
+            self.assertTrue(mgr.is_idle())
+            with patch("app.recorder.worker.StreamRecorder.run", lambda self: time.sleep(0.1)):
+                self.assertTrue(mgr.start_recording("999"))
+                self.assertFalse(mgr.start_recording("999"))
+                self.assertFalse(mgr.is_idle())
+                mgr.stop_all(wait_timeout=1.0)
+
+    def test_worker_keeps_last_valid_output_file_on_live_end_retry(self):
+        from app.core.config import DEFAULT_RECORDER_CONFIG
+        from app.recorder.worker import StreamRecorder
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = RecorderDatabase(os.path.join(tmp, "recorder.db"))
+            live_info = StreamInfo(uid="6708969", is_live=True, live_url="https://ex/live.m3u8", nickname="陳巧儀")
+            offline_info = StreamInfo(uid="6708969", is_live=False)
+
+            class _SeqApi:
+                def __init__(self):
+                    self.calls = 0
+                def get_live_info(self, uid):
+                    self.calls += 1
+                    return live_info if self.calls == 1 else offline_info
+
+            cfg = dict(DEFAULT_RECORDER_CONFIG)
+            cfg["output_dir"] = "recordings"
+            cfg["fallback_output_dir"] = ""
+            worker = StreamRecorder("6708969", tmp, cfg, _SeqApi(), db, initial_info=live_info)
+
+            seg_calls = {"n": 0}
+            def _fake_seg(self_w, url, out_file, active_root):
+                seg_calls["n"] += 1
+                with open(out_file, "wb") as f:
+                    f.write(b"valid-ts-data")
+                return False, 120, True, False, False, False
+
+            with patch.object(StreamRecorder, "_run_segment", _fake_seg), \
+                 patch("app.recorder.worker.probe_av_durations_ffprobe", return_value=(120.3, 120.0, "ffprobe", "")):
+                worker.run()
+
+            hist = db.list_history(limit=1)[0]
+            self.assertEqual(hist["reason"], "重啟時直播已結束")
+            self.assertAlmostEqual(hist["av_gap_seconds"], 0.3, places=2)
+            self.assertTrue(hist["output_file"].endswith(".ts"))
+
+    def test_worker_uses_api_live_url_without_s3_guessing(self):
+        from app.core.config import DEFAULT_RECORDER_CONFIG
+        from app.recorder.worker import StreamRecorder
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = RecorderDatabase(os.path.join(tmp, "recorder.db"))
+            live_info = StreamInfo(
+                uid="6708926",
+                is_live=True,
+                live_url="https://video-ws-hls-aws.langhongtw.com/live/6708926Y/playlist.m3u8",
+                flv_url="https://video-ws-hls-aws.langhongtw.com/live/6708926Y.flv",
+                nickname="陳嘉儀",
+            )
+            cfg = dict(DEFAULT_RECORDER_CONFIG)
+            cfg["output_dir"] = "recordings"
+            cfg["fallback_output_dir"] = ""
+            worker = StreamRecorder("6708926", tmp, cfg, _FakeApi({"6708926": live_info}), db, initial_info=live_info)
+
+            seen_urls = []
+            def _fake_seg(self_w, url, out_file, active_root):
+                seen_urls.append(url)
+                with open(out_file, "wb") as f:
+                    f.write(b"valid-ts-data")
+                return True, 10, False, False, False, False
+
+            with patch.object(StreamRecorder, "_run_segment", _fake_seg), \
+                 patch("app.recorder.worker.probe_av_durations_ffprobe", return_value=(10.0, 10.0, "ffprobe", "")):
+                worker.run()
+
+            self.assertEqual(seen_urls, ["https://video-ws-hls-aws.langhongtw.com/live/6708926Y/playlist.m3u8"])
+
+    def test_summarize_stderr_errors_filters_routine_http_eof_on_success(self):
+        from app.recorder.worker import StreamRecorder
+
+        routine_log = (
+            "[https @ 0x1] Error reading HTTP response: End of file\n"
+            "[tls @ 0x2] Unable to read from socket\n"
+        )
+        self.assertEqual(StreamRecorder._summarize_stderr_errors(routine_log, final_success=True), "")
+        self.assertEqual(StreamRecorder._summarize_stderr_errors(routine_log, final_success=False), "EOF")
+
+        real_eof = "[in#0 @ 0x3] Error during demuxing: End of file\n"
+        self.assertEqual(StreamRecorder._summarize_stderr_errors(real_eof, final_success=True), "EOF")
+
+
+if __name__ == "__main__":
+    unittest.main()

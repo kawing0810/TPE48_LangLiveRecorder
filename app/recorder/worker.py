@@ -278,6 +278,17 @@ class StreamRecorder:
         return success, int(time.time() - tstart), stalled, av_gap_abort, open_failed, disk_full_abort
 
     @staticmethod
+    def _try_recover_hls(refreshed, current_url):
+        if is_hls_url(current_url):
+            return None, None, None
+        ladder = build_source_ladder(refreshed.live_url, refreshed.flv_url)
+        hls_cand = next((u for _, u in ladder if is_hls_url(u)), "")
+        if not hls_cand:
+            return ladder, None, None
+        alive, msg = probe_stream_url_alive(hls_cand, timeout=3.0)
+        return ladder, (hls_cand if alive else None), msg
+
+    @staticmethod
     def _read_tail(path, max_chars=2000):
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -400,6 +411,15 @@ class StreamRecorder:
                             break
                         cand = nurl
                     if not found_alive:
+                        new_ladder, hls_cand, msg = self._try_recover_hls(refreshed, live_url)
+                        if new_ladder is not None:
+                            ladder = new_ladder
+                        if msg is not None:
+                            self._emit_log(f"** 預檢回切 HLS ({msg})")
+                        if hls_cand:
+                            live_url = hls_cand
+                            found_alive = True
+                    if not found_alive:
                         open_fail_rounds += 1
                         if open_fail_rounds >= 2:
                             final_success = True
@@ -410,6 +430,12 @@ class StreamRecorder:
                         live_url = ladder[0][1] if ladder else refreshed.live_url
                 else:
                     open_fail_rounds = 0
+                    new_ladder, hls_cand, msg = self._try_recover_hls(refreshed, live_url)
+                    if new_ladder is not None:
+                        ladder = new_ladder
+                    if hls_cand:
+                        self._emit_log(f"** 備援切換回 HLS ({msg})")
+                        live_url = hls_cand
 
                 delay = get_retry_delay_seconds(
                     self.restart_count,

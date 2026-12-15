@@ -131,6 +131,44 @@ class PollerAndManagerTests(unittest.TestCase):
         real_eof = "[in#0 @ 0x3] Error during demuxing: End of file\n"
         self.assertEqual(StreamRecorder._summarize_stderr_errors(real_eof, final_success=True), "EOF")
 
+    def test_worker_switches_back_from_flv_to_hls_on_stall_restart(self):
+        from app.core.config import DEFAULT_RECORDER_CONFIG
+        from app.recorder.worker import StreamRecorder
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = RecorderDatabase(os.path.join(tmp, "recorder.db"))
+            hls_url = "https://ex/7072002Y.m3u8"
+            flv_url = "https://ex/7072002Y.flv"
+            live_info = StreamInfo(uid="7072002", is_live=True, live_url=hls_url, flv_url=flv_url, nickname="胡詠晴")
+            cfg = dict(DEFAULT_RECORDER_CONFIG)
+            cfg["output_dir"] = "recordings"
+            cfg["fallback_output_dir"] = ""
+            cfg["fast_retry_delay_seconds"] = 0
+            worker = StreamRecorder("7072002", tmp, cfg, _FakeApi({"7072002": live_info}), db, initial_info=live_info)
+
+            seen_urls = []
+            def _fake_seg(self_w, url, out_file, active_root):
+                seen_urls.append(url)
+                if len(seen_urls) == 1:
+                    # First attempt on HLS fails to open -> falls back to FLV
+                    return False, 5, False, False, True, False
+                if len(seen_urls) == 2:
+                    # Second attempt on FLV stalls -> should probe HLS and switch back to HLS
+                    with open(out_file, "wb") as f:
+                        f.write(b"flv-data")
+                    return False, 30, True, False, False, False
+                # Third attempt succeeds on HLS
+                with open(out_file, "wb") as f:
+                    f.write(b"hls-data")
+                return True, 60, False, False, False, False
+
+            with patch.object(StreamRecorder, "_run_segment", _fake_seg), \
+                 patch("app.recorder.worker.probe_stream_url_alive", return_value=(True, "ok")), \
+                 patch("app.recorder.worker.probe_av_durations_ffprobe", return_value=(60.0, 60.0, "ffprobe", "")):
+                worker.run()
+
+            self.assertEqual(seen_urls, [hls_url, flv_url, hls_url])
+
 
 if __name__ == "__main__":
     unittest.main()

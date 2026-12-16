@@ -287,8 +287,6 @@ class MainWindow(QMainWindow):
         self.refresh_history_table()
         self._refresh_group_combo()
         self._render_member_table()
-        if self.tabs.currentIndex() == 1 and self.history_stack.currentIndex() == 1:
-            self.refresh_sessions_table()
 
         self.tick_timer = QTimer(self)
         self.tick_timer.timeout.connect(self._on_second_tick)
@@ -914,7 +912,7 @@ class MainWindow(QMainWindow):
         for item in res.get("newly_live") or []:
             self.tray_ctrl.notify("開播自動錄影", f"{item['nickname']} ({item['uid']}) 已開始錄影")
         self._render_member_table()
-        if self.tabs.currentIndex() == 1 and self.history_stack.currentIndex() == 1:
+        if self.stack.currentIndex() == 1 and self.history_stack.currentIndex() == 1:
             self.refresh_sessions_table()
 
     def _render_member_table(self):

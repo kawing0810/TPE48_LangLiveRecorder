@@ -46,6 +46,20 @@ class LivePoller:
                     uid, nickname=nickname, avatar_url=avatar_url, liveimg_url=liveimg_url, is_live=is_live
                 )
 
+            if m.get("group_name") == "akb48ttp":
+                if is_live and info and info.session_id:
+                    self.db.upsert_live_session(
+                        session_id=info.session_id,
+                        uid=uid,
+                        nickname=nickname,
+                        title=getattr(info, "title", ""),
+                        liveimg_url=liveimg_url,
+                        cdn_id=getattr(info, "cdn_id", 0),
+                        hotvalue=getattr(info, "hotvalue", 0),
+                    )
+                elif info is not None and not is_live:
+                    self.db.close_member_active_sessions(uid)
+
             is_rec = self.manager.is_recording(uid)
             if is_live and bool(m.get("auto_record")) and not is_rec:
                 if self.manager.start_recording(uid, initial_info=info):

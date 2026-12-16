@@ -54,6 +54,29 @@ class RecorderDatabase:
                 );
                 CREATE INDEX IF NOT EXISTS idx_history_ended_at ON recording_history(ended_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_history_uid ON recording_history(uid);
+                CREATE TABLE IF NOT EXISTS live_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    uid TEXT NOT NULL,
+                    nickname TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    liveimg_url TEXT NOT NULL DEFAULT '',
+                    cdn_id INTEGER NOT NULL DEFAULT 0,
+                    started_at TEXT NOT NULL DEFAULT '',
+                    ended_at TEXT NOT NULL DEFAULT '',
+                    last_seen_at TEXT NOT NULL DEFAULT '',
+                    peak_hotvalue INTEGER NOT NULL DEFAULT 0,
+                    last_hotvalue INTEGER NOT NULL DEFAULT 0,
+                    is_active INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE INDEX IF NOT EXISTS idx_sessions_uid ON live_sessions(uid);
+                CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON live_sessions(started_at DESC);
+                CREATE TABLE IF NOT EXISTS live_session_metrics (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL DEFAULT '',
+                    hotvalue INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_metrics_session_time ON live_session_metrics(session_id, recorded_at ASC);
                 """
             )
             cols = {r[1] for r in conn.execute("PRAGMA table_info(recording_history)").fetchall()}
@@ -61,6 +84,10 @@ class RecorderDatabase:
                 conn.execute("ALTER TABLE recording_history ADD COLUMN av_gap_seconds REAL DEFAULT NULL;")
             if "error_summary" not in cols:
                 conn.execute("ALTER TABLE recording_history ADD COLUMN error_summary TEXT NOT NULL DEFAULT '';")
+            if "session_id" not in cols:
+                conn.execute("ALTER TABLE recording_history ADD COLUMN session_id TEXT NOT NULL DEFAULT '';")
+            if "title" not in cols:
+                conn.execute("ALTER TABLE recording_history ADD COLUMN title TEXT NOT NULL DEFAULT '';")
 
     def list_members(self, group_name=None):
         with self._lock, self._connect() as conn:
@@ -160,14 +187,16 @@ class RecorderDatabase:
         av_gap_seconds=None,
         error_summary="",
         ended_at=None,
+        session_id="",
+        title="",
     ):
         ts = ended_at or datetime.now().isoformat(timespec="seconds")
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO recording_history
-                    (uid, nickname, mode, output_file, elapsed_seconds, success, reason, failure_category, restart_count, av_gap_seconds, error_summary, ended_at)
-                VALUES (?, ?, 'live', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (uid, nickname, mode, output_file, elapsed_seconds, success, reason, failure_category, restart_count, av_gap_seconds, error_summary, ended_at, session_id, title)
+                VALUES (?, ?, 'live', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(uid),
@@ -181,8 +210,118 @@ class RecorderDatabase:
                     (round(float(av_gap_seconds), 3) if av_gap_seconds is not None else None),
                     str(error_summary or ""),
                     ts,
+                    str(session_id or ""),
+                    str(title or ""),
                 ),
             )
+
+    def upsert_live_session(
+        self,
+        session_id,
+        uid,
+        nickname="",
+        title="",
+        liveimg_url="",
+        cdn_id=0,
+        hotvalue=0,
+        seen_at=None,
+        min_metric_interval_seconds=55,
+    ):
+        sid = str(session_id or "").strip()
+        uid_str = str(uid or "").strip()
+        if not sid or not uid_str:
+            return
+        now = seen_at or datetime.now().isoformat(timespec="seconds")
+        hv = max(0, int(hotvalue or 0))
+        cid = int(cdn_id or 0)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO live_sessions
+                    (session_id, uid, nickname, title, liveimg_url, cdn_id, started_at, ended_at, last_seen_at, peak_hotvalue, last_hotvalue, is_active)
+                VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, 1)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    nickname = CASE WHEN excluded.nickname != '' THEN excluded.nickname ELSE live_sessions.nickname END,
+                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE live_sessions.title END,
+                    liveimg_url = CASE WHEN excluded.liveimg_url != '' THEN excluded.liveimg_url ELSE live_sessions.liveimg_url END,
+                    cdn_id = CASE WHEN excluded.cdn_id > 0 THEN excluded.cdn_id ELSE live_sessions.cdn_id END,
+                    ended_at = '',
+                    last_seen_at = excluded.last_seen_at,
+                    peak_hotvalue = MAX(live_sessions.peak_hotvalue, excluded.peak_hotvalue),
+                    last_hotvalue = excluded.last_hotvalue,
+                    is_active = 1
+                """,
+                (sid, uid_str, str(nickname or ""), str(title or ""), str(liveimg_url or ""), cid, now, now, hv, hv),
+            )
+            last_row = conn.execute(
+                "SELECT recorded_at FROM live_session_metrics WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+                (sid,),
+            ).fetchone()
+            should_insert = last_row is None
+            if last_row is not None:
+                try:
+                    dt_prev = datetime.fromisoformat(str(last_row["recorded_at"])[:19])
+                    dt_now = datetime.fromisoformat(str(now)[:19])
+                    should_insert = (dt_now - dt_prev).total_seconds() >= int(min_metric_interval_seconds)
+                except Exception:
+                    should_insert = True
+            if should_insert:
+                conn.execute(
+                    "INSERT INTO live_session_metrics (session_id, recorded_at, hotvalue) VALUES (?, ?, ?)",
+                    (sid, now, hv),
+                )
+
+    def close_member_active_sessions(self, uid, ended_at=None):
+        uid_str = str(uid or "").strip()
+        if not uid_str:
+            return 0
+        fallback_end = ended_at or datetime.now().isoformat(timespec="seconds")
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE live_sessions
+                SET is_active = 0,
+                    ended_at = CASE WHEN last_seen_at != '' THEN last_seen_at ELSE ? END
+                WHERE uid = ? AND is_active = 1
+                """,
+                (fallback_end, uid_str),
+            )
+            return cur.rowcount
+
+    def list_live_sessions(self, limit=50, uid=None):
+        with self._lock, self._connect() as conn:
+            if uid:
+                rows = conn.execute(
+                    "SELECT * FROM live_sessions WHERE uid = ? ORDER BY started_at DESC LIMIT ?",
+                    (str(uid).strip(), int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM live_sessions ORDER BY started_at DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_live_session_detail(self, session_id):
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM live_sessions WHERE session_id = ?", (sid,)).fetchone()
+            if not row:
+                return None
+            metrics = conn.execute(
+                "SELECT recorded_at, hotvalue FROM live_session_metrics WHERE session_id = ? ORDER BY id ASC",
+                (sid,),
+            ).fetchall()
+            recs = conn.execute(
+                "SELECT * FROM recording_history WHERE session_id = ? ORDER BY id DESC",
+                (sid,),
+            ).fetchall()
+            detail = dict(row)
+            detail["metrics"] = [dict(m) for m in metrics]
+            detail["recordings"] = [dict(r) for r in recs]
+            return detail
 
     def list_history(self, limit=100):
         with self._lock, self._connect() as conn:

@@ -57,6 +57,8 @@ class StreamRecorder:
         self.pid = 0
         self.nickname = getattr(initial_info, "nickname", "") or self.uid
         self.liveimg_url = getattr(initial_info, "liveimg_url", "") or ""
+        self.session_id = getattr(initial_info, "session_id", "") or ""
+        self.title = getattr(initial_info, "title", "") or ""
         self.current_output_file = ""
         self.last_valid_output_file = ""
         self.last_stderr_path = ""
@@ -332,6 +334,8 @@ class StreamRecorder:
 
             self.nickname = info.nickname or self.nickname
             self.liveimg_url = info.liveimg_url or self.liveimg_url
+            self.session_id = getattr(info, "session_id", "") or ""
+            self.title = getattr(info, "title", "") or ""
 
             primary_root, fallback_root = resolve_output_roots(
                 self.cfg["output_dir"], self.cfg["fallback_output_dir"], self.base_dir
@@ -478,6 +482,8 @@ class StreamRecorder:
                     restart_count=self.restart_count,
                     av_gap_seconds=final_gap,
                     error_summary=err_summary,
+                    session_id=self.session_id,
+                    title=self.title,
                 )
             if self.on_finished:
                 try:

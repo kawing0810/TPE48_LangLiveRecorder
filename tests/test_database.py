@@ -54,6 +54,24 @@ class DatabaseAndCoreTests(unittest.TestCase):
         self.assertEqual(cfg["output_dir"], "recordings")
         self.assertTrue(output_drive(r"E:\LangLiveRecorder_Alpha7\a.ts").upper().startswith("E:"))
 
+    def test_live_sessions_and_metrics_throttling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = RecorderDatabase(os.path.join(tmp, "recorder.db"))
+            db.upsert_live_session("5466567Yabc", "5466567", "黃昱燕", title="晚安", hotvalue=1000, seen_at="2026-12-16T12:00:00")
+            db.upsert_live_session("5466567Yabc", "5466567", "黃昱燕", title="晚安", hotvalue=5000, seen_at="2026-12-16T12:00:10")
+            db.upsert_live_session("5466567Yabc", "5466567", "黃昱燕", title="晚安", hotvalue=3000, seen_at="2026-12-16T12:01:05")
+            db.close_member_active_sessions("5466567")
+            db.append_history("5466567", "黃昱燕", "x.ts", 65, True, "正常", session_id="5466567Yabc", title="晚安")
+
+            detail = db.get_live_session_detail("5466567Yabc")
+            self.assertIsNotNone(detail)
+            self.assertEqual(detail["is_active"], 0)
+            self.assertEqual(detail["ended_at"], "2026-12-16T12:01:05")
+            self.assertEqual(detail["peak_hotvalue"], 5000)
+            self.assertEqual(len(detail["metrics"]), 2)
+            self.assertEqual(len(detail["recordings"]), 1)
+            self.assertEqual(detail["recordings"][0]["title"], "晚安")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -217,8 +217,11 @@ class HistoryUiSmokeTests(unittest.TestCase):
     def test_c2_history_tab_and_detail_panel(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from datetime import datetime, timedelta
-        from PySide6.QtWidgets import QApplication
-        from app.ui.main_window import MainWindow
+        try:
+            from PySide6.QtWidgets import QApplication
+            from app.ui.main_window import MainWindow
+        except ImportError:
+            self.skipTest("PySide6 not installed")
 
         app = QApplication.instance() or QApplication([])
         self.assertIsNotNone(app)

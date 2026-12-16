@@ -558,16 +558,23 @@ class MainWindow(QMainWindow):
         bar.setSpacing(6)
         self.btn_hist_rec = QPushButton("錄影紀錄")
         self.btn_hist_sess = QPushButton("開播紀錄")
-        for idx, b in enumerate((self.btn_hist_rec, self.btn_hist_sess)):
-            b.setCheckable(True)
-            b.setAutoExclusive(True)
+        self._hist_sub_btns = [self.btn_hist_rec, self.btn_hist_sess]
+        for idx, b in enumerate(self._hist_sub_btns):
+            b.setObjectName("TabBtn")
+            b.setProperty("active", idx == 0)
             b.clicked.connect(lambda _=False, i=idx: self._switch_history_subtab(i))
             bar.addWidget(b)
-        self.btn_hist_rec.setChecked(True)
         bar.addStretch(1)
         hint = QLabel("雙擊「開播紀錄」可查看最高人氣與人氣曲線")
         hint.setStyleSheet("color:#64748B;font-size:11px;")
         bar.addWidget(hint)
+        self.cmb_hist_limit = QComboBox()
+        self.cmb_hist_limit.addItem("最新 50 筆", 50)
+        self.cmb_hist_limit.addItem("最新 200 筆", 200)
+        self.cmb_hist_limit.addItem("最新 500 筆", 500)
+        self.cmb_hist_limit.addItem("全部紀錄", 100000)
+        self.cmb_hist_limit.currentIndexChanged.connect(self.refresh_history_table)
+        bar.addWidget(self.cmb_hist_limit)
         v.addLayout(bar)
 
         self.history_stack = QStackedWidget()
@@ -592,6 +599,10 @@ class MainWindow(QMainWindow):
 
     def _switch_history_subtab(self, idx):
         self.history_stack.setCurrentIndex(idx)
+        for i, b in enumerate(self._hist_sub_btns):
+            b.setProperty("active", i == idx)
+            b.style().unpolish(b)
+            b.style().polish(b)
         if idx == 1:
             self.refresh_sessions_table()
 
@@ -1168,8 +1179,13 @@ class MainWindow(QMainWindow):
         if self.tabs.currentIndex() == 1 and self.history_stack.currentIndex() == 1:
             self.refresh_sessions_table()
 
+    def _history_limit(self):
+        if hasattr(self, "cmb_hist_limit"):
+            return int(self.cmb_hist_limit.currentData() or 50)
+        return 50
+
     def refresh_history_table(self):
-        rows = self.db.list_history(limit=50)
+        rows = self.db.list_history(limit=self._history_limit())
         self.history_table.setRowCount(len(rows))
         self._history_files = []
         self._history_session_ids = []
@@ -1216,7 +1232,7 @@ class MainWindow(QMainWindow):
         self.refresh_sessions_table()
 
     def refresh_sessions_table(self):
-        rows = self.db.list_live_sessions(limit=50)
+        rows = self.db.list_live_sessions(limit=self._history_limit())
         self.sessions_table.setRowCount(len(rows))
         self._session_ids = []
         mono = QFont("Consolas")
@@ -1227,8 +1243,8 @@ class MainWindow(QMainWindow):
             it_uid.setFont(mono)
             self.sessions_table.setItem(i, 1, it_uid)
             self.sessions_table.setItem(i, 2, QTableWidgetItem(r.get("title") or "-"))
-            st_s = str(r.get("started_at") or "").replace("T", " ")[5:16] or "-"
-            en_s = str(r.get("ended_at") or "").replace("T", " ")[5:16] or ("直播中" if r.get("is_active") else "-")
+            st_s = str(r.get("started_at") or "").replace("T", " ")[:16] or "-"
+            en_s = str(r.get("ended_at") or "").replace("T", " ")[:16] or ("直播中" if r.get("is_active") else "-")
             it_st = QTableWidgetItem(st_s)
             it_st.setFont(mono)
             it_en = QTableWidgetItem(en_s)

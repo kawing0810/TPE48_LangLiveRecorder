@@ -312,5 +312,64 @@ class HistoryUiSmokeTests(unittest.TestCase):
                 w.quit_application()
 
 
+class TrialAuditTests(unittest.TestCase):
+    def test_audit_finished_recording_healthy_vs_anomaly(self):
+        from datetime import datetime
+        from app.tools.trial_audit import audit_finished_recording
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_dir = os.path.join(tmp, "recordings")
+            log_dir = os.path.join(tmp, "log")
+            os.makedirs(rec_dir, exist_ok=True)
+            os.makedirs(log_dir, exist_ok=True)
+
+            ok_file = os.path.join(rec_dir, "ok.ts")
+            with open(ok_file, "wb") as f:
+                f.write(b"video")
+
+            fixed_now = datetime(2026, 12, 16, 17, 5, 0)
+
+            # Healthy recording -> no report created
+            res_ok = {
+                "success": True,
+                "reason": "normal_end",
+                "nickname": "成員甲",
+                "session_id": "100Ys1",
+                "elapsed_seconds": 120,
+                "restart_count": 0,
+                "av_gap_seconds": 0.1,
+                "error_summary": "",
+                "output_file": ok_file,
+            }
+            self.assertIsNone(audit_finished_recording(tmp, "100", res_ok, now=fixed_now))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "docs", "trial_reports", "2026-12-16.md")))
+
+            # Anomaly recording -> report appended with stderr tail
+            stderr_path = os.path.join(log_dir, "ffmpeg-stderr-100-1700000000.log")
+            with open(stderr_path, "w", encoding="utf-8") as f:
+                f.write("line1\nServer returned 404 Not Found\n")
+
+            res_bad = {
+                "success": False,
+                "reason": "stream_error",
+                "nickname": "成員甲",
+                "session_id": "100Ys1",
+                "elapsed_seconds": 45,
+                "restart_count": 3,
+                "av_gap_seconds": 1.5,
+                "error_summary": "404 Not Found",
+                "output_file": ok_file,
+            }
+            report = audit_finished_recording(tmp, "100", res_bad, now=fixed_now)
+            self.assertIsNotNone(report)
+            self.assertTrue(os.path.isfile(report))
+            with open(report, "r", encoding="utf-8") as f:
+                content = f.read()
+            self.assertIn("成員甲 (100)", content)
+            self.assertIn("restart_count=3", content)
+            self.assertIn("av_gap_seconds=1.500s", content)
+            self.assertIn("Server returned 404 Not Found", content)
+
+
 if __name__ == "__main__":
     unittest.main()

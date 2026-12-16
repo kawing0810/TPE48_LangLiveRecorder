@@ -5,6 +5,7 @@
 import threading
 
 from app.recorder.worker import StreamRecorder
+from app.tools.trial_audit import audit_finished_recording
 
 
 class RecorderManager:
@@ -53,6 +54,10 @@ class RecorderManager:
             def _handle_finished(finished_uid, res):
                 with self._lock:
                     self._tasks.pop(finished_uid, None)
+                try:
+                    audit_finished_recording(self.base_dir, finished_uid, res)
+                except Exception:
+                    pass
                 if self.on_finished:
                     self.on_finished(finished_uid, res)
 

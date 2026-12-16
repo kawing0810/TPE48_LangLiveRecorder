@@ -334,8 +334,8 @@ class StreamRecorder:
 
             self.nickname = info.nickname or self.nickname
             self.liveimg_url = info.liveimg_url or self.liveimg_url
-            self.session_id = getattr(info, "session_id", "") or ""
-            self.title = getattr(info, "title", "") or ""
+            self.session_id = getattr(info, "session_id", "") or self.session_id
+            self.title = getattr(info, "title", "") or self.title
 
             primary_root, fallback_root = resolve_output_roots(
                 self.cfg["output_dir"], self.cfg["fallback_output_dir"], self.base_dir

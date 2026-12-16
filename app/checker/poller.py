@@ -47,7 +47,7 @@ class LivePoller:
                 )
 
             if m.get("group_name") == "akb48ttp":
-                if is_live and info and info.session_id:
+                if is_live and getattr(info, "session_id", ""):
                     self.db.upsert_live_session(
                         session_id=info.session_id,
                         uid=uid,

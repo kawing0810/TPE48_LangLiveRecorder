@@ -54,23 +54,38 @@ class DatabaseAndCoreTests(unittest.TestCase):
         self.assertEqual(cfg["output_dir"], "recordings")
         self.assertTrue(output_drive(r"E:\LangLiveRecorder_Alpha7\a.ts").upper().startswith("E:"))
 
-    def test_live_sessions_and_metrics_throttling(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            db = RecorderDatabase(os.path.join(tmp, "recorder.db"))
-            db.upsert_live_session("5466567Yabc", "5466567", "黃昱燕", title="晚安", hotvalue=1000, seen_at="2026-12-16T12:00:00")
-            db.upsert_live_session("5466567Yabc", "5466567", "黃昱燕", title="晚安", hotvalue=5000, seen_at="2026-12-16T12:00:10")
-            db.upsert_live_session("5466567Yabc", "5466567", "黃昱燕", title="晚安", hotvalue=3000, seen_at="2026-12-16T12:01:05")
-            db.close_member_active_sessions("5466567")
-            db.append_history("5466567", "黃昱燕", "x.ts", 65, True, "正常", session_id="5466567Yabc", title="晚安")
+    def test_live_sessions_throttle_peak_and_backfill(self):
+        from datetime import datetime, timedelta
 
-            detail = db.get_live_session_detail("5466567Yabc")
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "recorder.db")
+            db = RecorderDatabase(db_path)
+            db.upsert_member("100", "成員A", "akb48ttp", auto_record=1)
+            t0 = datetime(2026, 12, 16, 12, 0, 0)
+            db.upsert_live_session("100Yabc", "100", "成員A", "午間直播", hotvalue=1200, seen_at=t0)
+            # Within 55s -> should NOT insert a second metric point, but SHOULD update peak
+            db.upsert_live_session("100Yabc", "100", "成員A", "午間直播", hotvalue=2500, seen_at=t0 + timedelta(seconds=20))
+            # After 55s -> SHOULD insert a second metric point
+            db.upsert_live_session("100Yabc", "100", "成員A", "午間直播", hotvalue=1800, seen_at=t0 + timedelta(seconds=65))
+            db.close_member_active_sessions("100", ended_at="2026-12-16T12:05:00")
+
+            detail = db.get_live_session_detail("100Yabc")
             self.assertIsNotNone(detail)
-            self.assertEqual(detail["is_active"], 0)
-            self.assertEqual(detail["ended_at"], "2026-12-16T12:01:05")
-            self.assertEqual(detail["peak_hotvalue"], 5000)
+            self.assertEqual(detail["session"]["peak_hotvalue"], 2500)
+            self.assertEqual(detail["session"]["is_active"], 0)
             self.assertEqual(len(detail["metrics"]), 2)
-            self.assertEqual(len(detail["recordings"]), 1)
-            self.assertEqual(detail["recordings"][0]["title"], "晚安")
+
+            # Test backfill on legacy recording_history when live_sessions is empty
+            db2_path = os.path.join(tmp, "legacy.db")
+            db2 = RecorderDatabase(db2_path)
+            db2.upsert_member("100", "成員A", "akb48ttp", auto_record=1)
+            db2.append_history("100", "成員A", "a.ts", 3600, True, "正常", ended_at="2026-12-15T21:00:00")
+            # Re-open to trigger _init_schema backfill
+            db2_reopened = RecorderDatabase(db2_path)
+            sessions = db2_reopened.list_live_sessions(limit=10)
+            self.assertEqual(len(sessions), 1)
+            self.assertEqual(sessions[0]["started_at"], "2026-12-15T20:00:00")
+            self.assertEqual(sessions[0]["ended_at"], "2026-12-15T21:00:00")
 
 
 if __name__ == "__main__":

@@ -63,15 +63,15 @@ class LangLiveClient:
         info.nickname = str(live_info.get("nickname") or "")
         info.avatar_url = str(live_info.get("headimg") or "")
         info.liveimg_url = str(live_info.get("liveimg") or "")
-        last_info = (payload.get("data") or {}).get("last_live_info") or {}
-        info.title = str(live_info.get("title") or last_info.get("title") or "")
+        last_live = (payload.get("data") or {}).get("last_live_info") or {}
+        info.title = str(live_info.get("title") or last_live.get("title") or "").strip()
         try:
             info.hotvalue = int(live_info.get("hotvalue") or 0)
-        except Exception:
+        except (TypeError, ValueError):
             info.hotvalue = 0
         try:
             info.cdn_id = int(live_info.get("cdn_id") or 0)
-        except Exception:
+        except (TypeError, ValueError):
             info.cdn_id = 0
 
         if live_info.get("live_status") == 1:

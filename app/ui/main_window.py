@@ -287,8 +287,8 @@ class MainWindow(QMainWindow):
         self.refresh_history_table()
         self._refresh_group_combo()
         self._render_member_table()
-        if self.stack.currentIndex() == 1:
-            self.refresh_history_table()
+        if self.tabs.currentIndex() == 1 and self.history_stack.currentIndex() == 1:
+            self.refresh_sessions_table()
 
         self.tick_timer = QTimer(self)
         self.tick_timer.timeout.connect(self._on_second_tick)
@@ -559,24 +559,20 @@ class MainWindow(QMainWindow):
         bar = QHBoxLayout()
         bar.setSpacing(6)
         self.btn_hist_rec = QPushButton("錄影紀錄")
-        self.btn_hist_rec.setObjectName("TabBtn")
-        self.btn_hist_rec.setCheckable(True)
-        self.btn_hist_rec.setChecked(True)
         self.btn_hist_sess = QPushButton("開播紀錄")
-        self.btn_hist_sess.setObjectName("TabBtn")
-        self.btn_hist_sess.setCheckable(True)
-        self.btn_hist_rec.clicked.connect(lambda: self._switch_history_mode(0))
-        self.btn_hist_sess.clicked.connect(lambda: self._switch_history_mode(1))
-        bar.addWidget(self.btn_hist_rec)
-        bar.addWidget(self.btn_hist_sess)
+        for idx, b in enumerate((self.btn_hist_rec, self.btn_hist_sess)):
+            b.setCheckable(True)
+            b.setAutoExclusive(True)
+            b.clicked.connect(lambda _=False, i=idx: self._switch_history_subtab(i))
+            bar.addWidget(b)
+        self.btn_hist_rec.setChecked(True)
         bar.addStretch(1)
-        lbl_hint = QLabel("雙擊開播紀錄可檢視單場詳情與人氣曲線")
-        lbl_hint.setStyleSheet("color:#6B7280;font-size:12px;")
-        bar.addWidget(lbl_hint)
+        hint = QLabel("雙擊「開播紀錄」可查看最高人氣與人氣曲線")
+        hint.setStyleSheet("color:#64748B;font-size:11px;")
+        bar.addWidget(hint)
         v.addLayout(bar)
 
         self.history_stack = QStackedWidget()
-
         self.history_table = QTableWidget(0, 8)
         self.history_table.setHorizontalHeaderLabels(["暱稱", "UID", "結果", "AV差", "異常摘要", "輸出碟", "值班建議", "結束時間"])
         self.history_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
@@ -585,24 +581,21 @@ class MainWindow(QMainWindow):
         self.history_table.cellDoubleClicked.connect(self._on_history_double_clicked)
         self.history_stack.addWidget(self.history_table)
 
-        self.session_table = QTableWidget(0, 5)
-        self.session_table.setHorizontalHeaderLabels(["暱稱", "UID", "直播標題", "開播時間", "時長"])
-        self.session_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.session_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.session_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.session_table.cellDoubleClicked.connect(self._on_session_double_clicked)
-        self.history_stack.addWidget(self.session_table)
+        self.sessions_table = QTableWidget(0, 6)
+        self.sessions_table.setHorizontalHeaderLabels(["暱稱", "UID", "直播標題", "開始時間", "結束時間", "時長"])
+        self.sessions_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.sessions_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.sessions_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.sessions_table.cellDoubleClicked.connect(self._on_session_double_clicked)
+        self.history_stack.addWidget(self.sessions_table)
 
         v.addWidget(self.history_stack, 1)
         return w
 
-    def _switch_history_mode(self, idx):
+    def _switch_history_subtab(self, idx):
         self.history_stack.setCurrentIndex(idx)
-        for i, b in enumerate((self.btn_hist_rec, self.btn_hist_sess)):
-            b.setChecked(i == idx)
-            b.setProperty("active", i == idx)
-            b.style().unpolish(b)
-            b.style().polish(b)
+        if idx == 1:
+            self.refresh_sessions_table()
 
     def _build_analytics_tab(self):
         w = QWidget()
@@ -921,8 +914,8 @@ class MainWindow(QMainWindow):
         for item in res.get("newly_live") or []:
             self.tray_ctrl.notify("開播自動錄影", f"{item['nickname']} ({item['uid']}) 已開始錄影")
         self._render_member_table()
-        if self.stack.currentIndex() == 1:
-            self.refresh_history_table()
+        if self.tabs.currentIndex() == 1 and self.history_stack.currentIndex() == 1:
+            self.refresh_sessions_table()
 
     def _render_member_table(self):
         grp = self.cmb_group.currentText()
@@ -1065,8 +1058,8 @@ class MainWindow(QMainWindow):
             self.last_snapshot = []
             self._refresh_group_combo()
             self._render_member_table()
-        if self.stack.currentIndex() == 1:
-            self.refresh_history_table()
+        if self.tabs.currentIndex() == 1 and self.history_stack.currentIndex() == 1:
+            self.refresh_sessions_table()
 
     def _on_member_context_menu(self, pos):
         row = self.member_table.rowAt(pos.y())
@@ -1119,16 +1112,16 @@ class MainWindow(QMainWindow):
             self.last_snapshot = []
             self._refresh_group_combo()
             self._render_member_table()
-        if self.stack.currentIndex() == 1:
-            self.refresh_history_table()
+        if self.tabs.currentIndex() == 1 and self.history_stack.currentIndex() == 1:
+            self.refresh_sessions_table()
 
     def _delete_member(self, uid):
         if QMessageBox.question(self, "確認", f"要從名單移除 {uid} 嗎？") == QMessageBox.Yes:
             self.db.delete_member(uid)
             self.last_snapshot = [m for m in self.last_snapshot if m["uid"] != uid]
             self._render_member_table()
-        if self.stack.currentIndex() == 1:
-            self.refresh_history_table()
+        if self.tabs.currentIndex() == 1 and self.history_stack.currentIndex() == 1:
+            self.refresh_sessions_table()
 
     # ---- MiniWindow Management ----
     def _ensure_mini_window(self, uid, nickname="", liveimg_url=""):
@@ -1153,8 +1146,8 @@ class MainWindow(QMainWindow):
         win.mark_active()
         win.show()
         self._render_member_table()
-        if self.stack.currentIndex() == 1:
-            self.refresh_history_table()
+        if self.tabs.currentIndex() == 1 and self.history_stack.currentIndex() == 1:
+            self.refresh_sessions_table()
 
     def _on_rec_log(self, uid, line):
         win = self.mini_windows.get(uid)
@@ -1174,14 +1167,14 @@ class MainWindow(QMainWindow):
             win.mark_finished(res)
         self.refresh_history_table()
         self._render_member_table()
-        if self.stack.currentIndex() == 1:
-            self.refresh_history_table()
+        if self.tabs.currentIndex() == 1 and self.history_stack.currentIndex() == 1:
+            self.refresh_sessions_table()
 
     def refresh_history_table(self):
         rows = self.db.list_history(limit=50)
         self.history_table.setRowCount(len(rows))
         self._history_files = []
-        self._history_sessions = []
+        self._history_session_ids = []
         mono = QFont("Consolas")
         for i, r in enumerate(rows):
             ok = is_success_record(r)
@@ -1190,7 +1183,7 @@ class MainWindow(QMainWindow):
             gap_str = f"{gap:.2f}s" if gap is not None else "-"
             out_path = r.get("output_file") or ""
             self._history_files.append(out_path)
-            self._history_sessions.append(r.get("session_id") or "")
+            self._history_session_ids.append(r.get("session_id") or "")
 
             self.history_table.setItem(i, 0, QTableWidgetItem(r.get("nickname") or r.get("uid") or ""))
             it_uid = QTableWidgetItem(r.get("uid") or "")
@@ -1222,55 +1215,53 @@ class MainWindow(QMainWindow):
             it_tm = QTableWidgetItem(str(r.get("ended_at", ""))[-8:])
             it_tm.setFont(mono)
             self.history_table.setItem(i, 7, it_tm)
+        self.refresh_sessions_table()
 
-        sessions = self.db.list_live_sessions(limit=50)
-        self.session_table.setRowCount(len(sessions))
+    def refresh_sessions_table(self):
+        rows = self.db.list_live_sessions(limit=50)
+        self.sessions_table.setRowCount(len(rows))
         self._session_ids = []
-        for i, s in enumerate(sessions):
-            self._session_ids.append(s.get("session_id") or "")
-            self.session_table.setItem(i, 0, QTableWidgetItem(s.get("nickname") or s.get("uid") or ""))
-            it_uid = QTableWidgetItem(s.get("uid") or "")
+        mono = QFont("Consolas")
+        for i, r in enumerate(rows):
+            self._session_ids.append(r.get("session_id") or "")
+            self.sessions_table.setItem(i, 0, QTableWidgetItem(r.get("nickname") or r.get("uid") or ""))
+            it_uid = QTableWidgetItem(r.get("uid") or "")
             it_uid.setFont(mono)
-            self.session_table.setItem(i, 1, it_uid)
-            self.session_table.setItem(i, 2, QTableWidgetItem(s.get("title") or "-"))
-
-            st_str = str(s.get("started_at") or "").replace("T", " ")[5:16]
-            is_act = bool(s.get("is_active"))
-            ed_str = "直播中" if is_act else str(s.get("ended_at") or "")[11:16]
-            span = f"{st_str}~{ed_str}" if st_str else "-"
-            it_span = QTableWidgetItem(span)
-            it_span.setFont(mono)
-            self.session_table.setItem(i, 3, it_span)
-
-            dur_str = format_duration_hm(s.get("started_at"), s.get("ended_at"), is_active=is_act)
-            it_dur = QTableWidgetItem(dur_str)
+            self.sessions_table.setItem(i, 1, it_uid)
+            self.sessions_table.setItem(i, 2, QTableWidgetItem(r.get("title") or "-"))
+            st_s = str(r.get("started_at") or "").replace("T", " ")[5:16] or "-"
+            en_s = str(r.get("ended_at") or "").replace("T", " ")[5:16] or ("直播中" if r.get("is_active") else "-")
+            it_st = QTableWidgetItem(st_s)
+            it_st.setFont(mono)
+            it_en = QTableWidgetItem(en_s)
+            it_en.setFont(mono)
+            it_dur = QTableWidgetItem(format_duration_hm(r.get("started_at", ""), r.get("ended_at", "")))
             it_dur.setFont(mono)
-            self.session_table.setItem(i, 4, it_dur)
+            self.sessions_table.setItem(i, 3, it_st)
+            self.sessions_table.setItem(i, 4, it_en)
+            self.sessions_table.setItem(i, 5, it_dur)
 
-    def _open_session_detail(self, sid):
-        if not sid:
-            return False
-        detail = self.db.get_live_session_detail(sid)
+    def _open_session_detail(self, session_id):
+        detail = self.db.get_live_session_detail(session_id)
         if not detail:
-            return False
+            QMessageBox.information(self, "提示", "找不到該場次的開播詳細紀錄。")
+            return
         dlg = SessionDetailDialog(detail, base_dir=self.base_dir, parent=self)
         dlg.exec()
-        return True
 
     def _on_session_double_clicked(self, row, _col):
         if 0 <= row < len(getattr(self, "_session_ids", [])):
             self._open_session_detail(self._session_ids[row])
 
     def _on_history_double_clicked(self, row, _col):
-        if 0 <= row < len(getattr(self, "_history_sessions", [])):
-            sid = self._history_sessions[row]
-            if sid and self._open_session_detail(sid):
-                return
         if 0 <= row < len(getattr(self, "_history_files", [])):
             path = self._history_files[row]
+            sid = self._history_session_ids[row] if row < len(getattr(self, "_history_session_ids", [])) else ""
             if path and os.path.isfile(path):
                 self.san_list.addItem(path)
                 self._switch_tab(3)
+            elif sid:
+                self._open_session_detail(sid)
             else:
                 QMessageBox.information(self, "提示", "找不到該場次的本地錄影檔案（可能已移動或刪除）。")
 

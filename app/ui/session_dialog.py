@@ -1,16 +1,16 @@
 #!/usr/bin/python
 # coding=utf-8
-"""Session detail dialog with QPainter hotvalue time-series chart."""
+"""Session detail dialog with QPainter popularity (hotvalue) curve."""
 
-from datetime import datetime
 import os
+from datetime import datetime
 
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QDialog,
+    QFormLayout,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -19,189 +19,193 @@ from PySide6.QtWidgets import (
 )
 
 
-def format_duration_hm(started_at, ended_at, is_active=False):
+def format_duration_hm(started_at: str, ended_at: str) -> str:
     if not started_at:
         return "-"
+    if not ended_at:
+        return "直播中"
     try:
-        t0 = datetime.fromisoformat(str(started_at)[:19])
-        t1 = datetime.now() if is_active or not ended_at else datetime.fromisoformat(str(ended_at)[:19])
-        secs = max(0, int((t1 - t0).total_seconds()))
-        h, rem = divmod(secs, 3600)
-        m, _ = divmod(rem, 60)
-        return f"{h:02d}:{m:02d}"
+        s_dt = datetime.fromisoformat(str(started_at)[:19])
+        e_dt = datetime.fromisoformat(str(ended_at)[:19])
+        secs = max(0, int((e_dt - s_dt).total_seconds()))
+        hh, rem = divmod(secs, 3600)
+        mm = rem // 60
+        return f"{hh:02d}:{mm:02d}"
     except Exception:
         return "-"
 
 
 class HotvalueChartWidget(QWidget):
-    """Lightweight QPainter line chart for per-minute hotvalue."""
+    """Lightweight QPainter line chart for per-minute hotvalue metrics."""
 
     def __init__(self, metrics=None, parent=None):
         super().__init__(parent)
-        self._metrics = list(metrics or [])
-        self.setMinimumHeight(240)
+        self._metrics = metrics or []
+        self.setMinimumHeight(230)
 
     def paintEvent(self, _event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        w, h = self.width(), self.height()
+        w = self.width()
+        h = self.height()
 
-        painter.fillRect(self.rect(), QColor("#FFFFFF"))
-        border_pen = QPen(QColor("#E5E7EB"), 1)
-        painter.setPen(border_pen)
-        painter.drawRoundedRect(1, 1, w - 2, h - 2, 6, 6)
+        painter.fillRect(0, 0, w, h, QColor("#FFFFFF"))
+        painter.setPen(QPen(QColor("#E2E8F0"), 1))
+        painter.drawRoundedRect(0, 0, w - 1, h - 1, 6, 6)
 
         if not self._metrics:
-            painter.setPen(QColor("#6B7280"))
-            painter.setFont(QFont("Microsoft JhengHei UI", 10))
-            painter.drawText(self.rect(), Qt.AlignCenter, "尚無人氣指數紀錄（需開播期間輪詢累積）")
+            painter.setPen(QColor("#64748B"))
+            painter.setFont(QFont("Microsoft JhengHei", 10))
+            painter.drawText(self.rect(), Qt.AlignCenter, "此場次無歷史人氣數據")
             return
 
-        pad_l, pad_r, pad_t, pad_b = 64, 20, 24, 34
-        plot_w = max(10, w - pad_l - pad_r)
-        plot_h = max(10, h - pad_t - pad_b)
+        left, right, top, bottom = 64, 18, 22, 34
+        pw = max(10, w - left - right)
+        ph = max(10, h - top - bottom)
 
         vals = [max(0, int(m.get("hotvalue") or 0)) for m in self._metrics]
         max_v = max(vals) if vals else 1
         if max_v <= 0:
             max_v = 100
-        # Round up nicely for top gridline
-        y_max = int(max_v * 1.1) or 1
 
-        # Gridlines & Y labels
-        grid_pen = QPen(QColor("#F3F4F6"), 1)
-        lbl_pen = QPen(QColor("#6B7280"))
+        # Grid lines + Y labels
         painter.setFont(QFont("Consolas", 8))
-        steps = 4
-        for i in range(steps + 1):
-            frac = i / steps
-            y = pad_t + plot_h * (1.0 - frac)
-            painter.setPen(grid_pen)
-            painter.drawLine(int(pad_l), int(y), int(pad_l + plot_w), int(y))
-            painter.setPen(lbl_pen)
-            val_lbl = f"{int(y_max * frac):,}"
-            painter.drawText(4, int(y - 8), pad_l - 10, 16, Qt.AlignRight | Qt.AlignVCenter, val_lbl)
+        for step in range(5):
+            frac = step / 4.0
+            y = top + ph - frac * ph
+            painter.setPen(QPen(QColor("#F1F5F9"), 1))
+            painter.drawLine(int(left), int(y), int(left + pw), int(y))
+            lbl_val = int(round(max_v * frac))
+            painter.setPen(QColor("#64748B"))
+            painter.drawText(4, int(y) - 7, left - 10, 14, Qt.AlignRight | Qt.AlignVCenter, f"{lbl_val:,}")
 
-        # Compute points
+        # Build points
         n = len(self._metrics)
         pts = []
-        for idx, m in enumerate(self._metrics):
-            x = pad_l + (plot_w * 0.5 if n == 1 else plot_w * (idx / (n - 1)))
+        for i, m in enumerate(self._metrics):
+            x = left + (pw * i / max(1, n - 1)) if n > 1 else left + pw / 2.0
             v = max(0, int(m.get("hotvalue") or 0))
-            y = pad_t + plot_h * (1.0 - (v / y_max))
+            y = top + ph - (v / max_v) * ph
             pts.append(QPointF(x, y))
 
-        # Fill area under line
         if len(pts) >= 2:
-            fill_path = QPainterPath()
-            fill_path.moveTo(pts[0].x(), pad_t + plot_h)
+            area = QPainterPath()
+            area.moveTo(pts[0].x(), top + ph)
             for p in pts:
-                fill_path.lineTo(p)
-            fill_path.lineTo(pts[-1].x(), pad_t + plot_h)
-            fill_path.closeSubpath()
-            grad = QLinearGradient(0, pad_t, 0, pad_t + plot_h)
-            grad.setColorAt(0.0, QColor(234, 88, 12, 60))
+                area.lineTo(p)
+            area.lineTo(pts[-1].x(), top + ph)
+            area.closeSubpath()
+            grad = QLinearGradient(0, top, 0, top + ph)
+            grad.setColorAt(0.0, QColor(234, 88, 12, 65))
             grad.setColorAt(1.0, QColor(234, 88, 12, 5))
-            painter.fillPath(fill_path, grad)
+            painter.fillPath(area, grad)
 
-            line_path = QPainterPath(pts[0])
+            line_path = QPainterPath()
+            line_path.moveTo(pts[0])
             for p in pts[1:]:
                 line_path.lineTo(p)
-            painter.setPen(QPen(QColor("#EA580C"), 2.2))
+            painter.setPen(QPen(QColor("#EA580C"), 2))
             painter.drawPath(line_path)
 
-        # Peak dot & X-axis labels
+        # Draw sample dots & highlight peak
         peak_idx = vals.index(max(vals))
-        painter.setBrush(QColor("#EA580C"))
-        painter.setPen(QPen(QColor("#FFFFFF"), 1.5))
-        for idx, p in enumerate(pts):
-            r = 4.5 if idx == peak_idx else 2.2
-            if n <= 40 or idx == peak_idx:
-                painter.drawEllipse(p, r, r)
+        for i, p in enumerate(pts):
+            if i == peak_idx:
+                painter.setBrush(QColor("#DC2626"))
+                painter.setPen(QPen(QColor("#FFFFFF"), 1.5))
+                painter.drawEllipse(p, 4.5, 4.5)
+            elif len(pts) <= 60:
+                painter.setBrush(QColor("#EA580C"))
+                painter.setPen(Qt.NoPen)
+                painter.drawEllipse(p, 2.2, 2.2)
 
-        painter.setPen(lbl_pen)
-        label_count = min(n, 6)
-        if label_count >= 1:
-            idxs = [0] if label_count == 1 else [int(round(i * (n - 1) / (label_count - 1))) for i in range(label_count)]
-            for idx in dict.fromkeys(idxs):
-                tm = str(self._metrics[idx].get("recorded_at") or "")[11:16]
+        # X-axis time ticks (up to 6 labels)
+        painter.setPen(QColor("#64748B"))
+        tick_count = min(6, n)
+        if tick_count >= 1:
+            indices = [0] if tick_count == 1 else [round(i * (n - 1) / (tick_count - 1)) for i in range(tick_count)]
+            for idx in sorted(set(indices)):
+                tm_txt = str(self._metrics[idx].get("recorded_at", ""))[11:16]
                 x = pts[idx].x()
-                painter.drawText(int(x - 24), int(pad_t + plot_h + 6), 48, 20, Qt.AlignCenter, tm)
+                painter.drawText(int(x) - 22, int(top + ph + 6), 44, 18, Qt.AlignCenter, tm_txt)
 
 
 class SessionDetailDialog(QDialog):
-    """Modal dialog showing live session metadata, peak hotvalue, recordings, and chart."""
+    """Popup dialog showing live session metadata, peak hotvalue, and popularity curve."""
 
-    def __init__(self, detail, base_dir="", parent=None):
+    def __init__(self, detail: dict, base_dir: str = "", parent=None):
         super().__init__(parent)
-        self.detail = detail or {}
-        self.base_dir = base_dir
-        nick = self.detail.get("nickname") or self.detail.get("uid") or ""
-        self.setWindowTitle(f"開播詳情 — {nick}")
-        self.resize(760, 520)
+        sess = detail.get("session") or {}
+        metrics = detail.get("metrics") or []
+        recs = detail.get("recordings") or []
+
+        nick = sess.get("nickname") or sess.get("uid") or ""
+        self.setWindowTitle(f"{nick}｜場次詳情")
+        self.resize(680, 520)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(12)
 
-        # Top summary card
-        card = QFrame()
-        card.setStyleSheet("QFrame { background:#F9FAFB; border:1px solid #E5E7EB; border-radius:6px; }")
-        card_l = QHBoxLayout(card)
-        card_l.setContentsMargins(12, 12, 12, 12)
-        card_l.setSpacing(14)
+        # Header card: thumbnail + metadata
+        top_frame = QFrame()
+        top_frame.setStyleSheet("QFrame { background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 6px; }")
+        top_l = QHBoxLayout(top_frame)
+        top_l.setContentsMargins(12, 12, 12, 12)
+        top_l.setSpacing(14)
 
-        lbl_img = QLabel()
-        lbl_img.setFixedSize(112, 112)
-        lbl_img.setAlignment(Qt.AlignCenter)
-        lbl_img.setStyleSheet("background:#E5E7EB; border-radius:6px; color:#6B7280; font-size:11px;")
-        pix = self._find_cached_cover()
-        if pix is not None:
-            lbl_img.setPixmap(pix.scaled(112, 112, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
-        else:
-            lbl_img.setText("無封面快取")
-        card_l.addWidget(lbl_img)
+        lbl_cover = QLabel("無封面")
+        lbl_cover.setFixedSize(116, 116)
+        lbl_cover.setAlignment(Qt.AlignCenter)
+        lbl_cover.setStyleSheet("background: #E2E8F0; color: #64748B; border-radius: 4px; font-size: 11px;")
+        if base_dir and sess.get("uid"):
+            cache_dir = os.path.join(base_dir, "data", "liveimg_cache")
+            if os.path.isdir(cache_dir):
+                for ext in (".jpg", ".jpeg", ".png", ".webp"):
+                    cand = os.path.join(cache_dir, f"{sess['uid']}{ext}")
+                    if os.path.isfile(cand):
+                        pm = QPixmap(cand)
+                        if not pm.isNull():
+                            lbl_cover.setPixmap(pm.scaled(116, 116, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+                            lbl_cover.setText("")
+                        break
+        top_l.addWidget(lbl_cover)
 
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(6)
+        form = QFormLayout()
+        form.setSpacing(6)
+        started_s = str(sess.get("started_at") or "").replace("T", " ")[:16]
+        ended_s = str(sess.get("ended_at") or "").replace("T", " ")[:16] or ("進行中" if sess.get("is_active") else "-")
+        dur_s = format_duration_hm(sess.get("started_at", ""), sess.get("ended_at", ""))
+        peak_hv = int(sess.get("peak_hotvalue") or 0)
+        peak_txt = f"{peak_hv:,}" if peak_hv > 0 else "-"
 
-        started = str(self.detail.get("started_at") or "").replace("T", " ")[:16]
-        is_active = bool(self.detail.get("is_active"))
-        ended = "直播中" if is_active else str(self.detail.get("ended_at") or "").replace("T", " ")[:16]
-        dur = format_duration_hm(self.detail.get("started_at"), self.detail.get("ended_at"), is_active=is_active)
-        peak_hv = int(self.detail.get("peak_hotvalue") or 0)
-        recs = self.detail.get("recordings") or []
-        rec_summary = f"{len(recs)} 筆錄影" if recs else "無關聯錄影"
+        form.addRow("成員：", QLabel(f"{nick} ({sess.get('uid', '')})"))
+        form.addRow("標題：", QLabel(sess.get("title") or "-"))
+        form.addRow("開始時間：", QLabel(started_s or "-"))
+        form.addRow("結束時間：", QLabel(ended_s))
+        form.addRow("直播長度：", QLabel(dur_s))
+        lbl_peak = QLabel(peak_txt)
+        lbl_peak.setStyleSheet("font-weight: 700; color: #EA580C;")
+        form.addRow("最高人氣：", lbl_peak)
+        lbl_sid = QLabel(str(sess.get("session_id") or "-"))
+        lbl_sid.setStyleSheet("font-family: Consolas; color: #475569;")
+        form.addRow("Session ID：", lbl_sid)
+        top_l.addLayout(form, 1)
+        root.addWidget(top_frame)
 
-        items = [
-            ("成員：", f"{nick} ({self.detail.get('uid', '')})"),
-            ("標題：", self.detail.get("title") or "-"),
-            ("開始時間：", started or "-"),
-            ("結束時間：", ended or "-"),
-            ("直播長度：", dur),
-            ("最高人氣：", f"{peak_hv:,}"),
-            ("Session ID：", self.detail.get("session_id") or "-"),
-            ("錄影關聯：", rec_summary),
-        ]
-        for row_idx, (k, v) in enumerate(items):
-            lk = QLabel(k)
-            lk.setStyleSheet("color:#6B7280; border:none; font-weight:600;")
-            lv = QLabel(str(v))
-            lv.setStyleSheet("color:#111827; border:none;")
-            lv.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            grid.addWidget(lk, row_idx, 0)
-            grid.addWidget(lv, row_idx, 1)
-        grid.setColumnStretch(1, 1)
-        card_l.addLayout(grid, 1)
-        root.addWidget(card)
-
-        lbl_chart = QLabel("人氣指數變化（每分鐘取樣）")
-        lbl_chart.setStyleSheet("font-weight:700; color:#111827;")
+        # Popularity chart
+        lbl_chart = QLabel(f"人氣指數曲線（取樣點：{len(metrics)} 筆）")
+        lbl_chart.setStyleSheet("font-weight: 700; font-size: 12px; color: #334155;")
         root.addWidget(lbl_chart)
+        root.addWidget(HotvalueChartWidget(metrics), 1)
 
-        chart = HotvalueChartWidget(self.detail.get("metrics") or [], parent=self)
-        root.addWidget(chart, 1)
+        if recs:
+            rec_paths = ", ".join(os.path.basename(r.get("output_file") or "") for r in recs if r.get("output_file"))
+            if rec_paths:
+                lbl_rec = QLabel(f"關聯錄影檔：{rec_paths}")
+                lbl_rec.setStyleSheet("color: #475569; font-size: 11px;")
+                lbl_rec.setWordWrap(True)
+                root.addWidget(lbl_rec)
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
@@ -209,18 +213,3 @@ class SessionDetailDialog(QDialog):
         btn_close.clicked.connect(self.accept)
         btn_row.addWidget(btn_close)
         root.addLayout(btn_row)
-
-    def _find_cached_cover(self):
-        uid = str(self.detail.get("uid") or "").strip()
-        if not uid or not self.base_dir:
-            return None
-        cache_dir = os.path.join(self.base_dir, "data", "liveimg_cache")
-        if not os.path.isdir(cache_dir):
-            return None
-        for name in os.listdir(cache_dir):
-            if name.startswith(uid):
-                p = os.path.join(cache_dir, name)
-                pix = QPixmap(p)
-                if not pix.isNull():
-                    return pix
-        return None

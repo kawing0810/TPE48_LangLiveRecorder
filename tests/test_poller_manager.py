@@ -169,42 +169,47 @@ class PollerAndManagerTests(unittest.TestCase):
 
             self.assertEqual(seen_urls, [hls_url, flv_url, hls_url])
 
-    def test_poller_tracks_only_akb48ttp_sessions_and_worker_saves_session_id(self):
+    def test_poller_tracks_akb48ttp_sessions_only_and_worker_records_session_id(self):
         from app.core.config import DEFAULT_RECORDER_CONFIG
         from app.recorder.worker import StreamRecorder
 
         with tempfile.TemporaryDirectory() as tmp:
             db = RecorderDatabase(os.path.join(tmp, "recorder.db"))
-            db.upsert_member("100", "A", "akb48ttp", auto_record=1)
-            db.upsert_member("200", "B", "other", auto_record=0)
+            db.upsert_member("100", "成員A", "akb48ttp", auto_record=1)
+            db.upsert_member("200", "成員B", "other", auto_record=0)
 
-            info_a = StreamInfo(uid="100", is_live=True, live_url="https://ex/100.m3u8", session_id="100Ysess", nickname="A", title="聊天", hotvalue=12345)
-            info_b = StreamInfo(uid="200", is_live=True, live_url="https://ex/200.m3u8", session_id="200Ysess", nickname="B", title="其他", hotvalue=999)
-            mgr = RecorderManager(tmp, lambda: {"output_dir": "recordings", "fallback_output_dir": "", "disk_min_free_mb": 256}, _FakeApi({"100": info_a, "200": info_b}), db)
-            poller = LivePoller(db, _FakeApi({"100": info_a, "200": info_b}), mgr, max_workers=2)
+            api = _FakeApi({
+                "100": StreamInfo(uid="100", is_live=True, live_url="https://ex/100.m3u8", session_id="100Ylive1", nickname="成員A", title="聊天", hotvalue=8888),
+                "200": StreamInfo(uid="200", is_live=True, live_url="https://ex/200.m3u8", session_id="200Ylive1", nickname="成員B", title="其他", hotvalue=9999),
+            })
+            mgr = RecorderManager(tmp, lambda: {"output_dir": "recordings", "fallback_output_dir": "", "disk_min_free_mb": 256}, api, db)
+            poller = LivePoller(db, api, mgr, max_workers=2)
 
             with patch.object(mgr, "start_recording", return_value=False):
                 poller.poll_once("all")
 
             sessions = db.list_live_sessions(limit=10)
-            self.assertEqual([s["session_id"] for s in sessions], ["100Ysess"])
-            self.assertEqual(sessions[0]["peak_hotvalue"], 12345)
+            self.assertEqual([s["session_id"] for s in sessions], ["100Ylive1"])
+            self.assertEqual(sessions[0]["title"], "聊天")
+            self.assertEqual(sessions[0]["peak_hotvalue"], 8888)
 
+            # Now verify StreamRecorder records session_id & title in recording_history
             cfg = dict(DEFAULT_RECORDER_CONFIG)
             cfg["output_dir"] = "recordings"
             cfg["fallback_output_dir"] = ""
-            def _fake_seg(self_w, u, out_f, ar):
-                with open(out_f, "wb") as fh:
-                    fh.write(b"ts")
-                return True, 10, False, False, False, False
+            worker = StreamRecorder("100", tmp, cfg, api, db, initial_info=api.get_live_info("100"))
 
-            worker = StreamRecorder("100", tmp, cfg, _FakeApi({"100": info_a}), db, initial_info=info_a)
+            def _fake_seg(self_w, url, out_file, active_root):
+                with open(out_file, "wb") as f:
+                    f.write(b"ts")
+                return True, 12, False, False, False, False
+
             with patch.object(StreamRecorder, "_run_segment", _fake_seg), \
-                 patch("app.recorder.worker.probe_av_durations_ffprobe", return_value=(10.0, 10.0, "ffprobe", "")):
+                 patch("app.recorder.worker.probe_av_durations_ffprobe", return_value=(12.0, 12.0, "ffprobe", "")):
                 worker.run()
 
             hist = db.list_history(limit=1)[0]
-            self.assertEqual(hist["session_id"], "100Ysess")
+            self.assertEqual(hist["session_id"], "100Ylive1")
             self.assertEqual(hist["title"], "聊天")
 
 

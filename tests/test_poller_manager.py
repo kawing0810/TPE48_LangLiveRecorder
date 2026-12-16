@@ -213,5 +213,101 @@ class PollerAndManagerTests(unittest.TestCase):
             self.assertEqual(hist["title"], "聊天")
 
 
+class HistoryUiSmokeTests(unittest.TestCase):
+    def test_c2_history_tab_and_detail_panel(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from datetime import datetime, timedelta
+        from PySide6.QtWidgets import QApplication
+        from app.ui.main_window import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "data"), exist_ok=True)
+            db = RecorderDatabase(os.path.join(tmp, "data", "recorder.db"))
+            db.upsert_member("100", "成員甲", "akb48ttp", auto_record=1)
+            db.upsert_member("200", "成員乙", "akb48ttp", auto_record=1)
+
+            now_dt = datetime.now()
+            t1_start = now_dt - timedelta(hours=1)
+            t1_mid = now_dt - timedelta(minutes=30)
+            t1_end = now_dt - timedelta(minutes=10)
+            db.upsert_live_session("100Ys1", "100", "成員甲", "有曲線的場次", "", 1, 1200, seen_at=t1_start, min_metric_interval_seconds=0)
+            db.upsert_live_session("100Ys1", "100", "成員甲", "有曲線的場次", "", 1, 2500, seen_at=t1_mid, min_metric_interval_seconds=0)
+            db.close_member_active_sessions("100", ended_at=t1_end.isoformat(timespec="seconds"))
+
+            t2_start = now_dt - timedelta(hours=2)
+            t2_end = now_dt - timedelta(minutes=70)
+            db.upsert_live_session("200Ys2", "200", "成員乙", "無曲線的場次", "", 1, 0, seen_at=t2_start, min_metric_interval_seconds=0)
+            db.close_member_active_sessions("200", ended_at=t2_end.isoformat(timespec="seconds"))
+            conn = db._connect()
+            try:
+                conn.execute("DELETE FROM live_session_metrics WHERE session_id = ?", ("200Ys2",))
+                conn.commit()
+            finally:
+                conn.close()
+
+            db.append_history(
+                uid="100",
+                nickname="成員甲",
+                output_file=os.path.join(tmp, "recordings", "a.ts"),
+                elapsed_seconds=3000,
+                success=1,
+                reason="normal_end",
+                ended_at=t1_end.isoformat(timespec="seconds"),
+                session_id="100Ys1",
+                title="有曲線的場次",
+            )
+            db.append_history(
+                uid="200",
+                nickname="成員乙",
+                output_file="",
+                elapsed_seconds=3200,
+                success=0,
+                reason="stream_error",
+                failure_category="stream_error",
+                error_summary="stream error",
+                ended_at=t2_end.isoformat(timespec="seconds"),
+                session_id="200Ys2",
+                title="無曲線的場次",
+            )
+
+            w = MainWindow(tmp)
+            try:
+                w.refresh_history_table()
+                self.assertEqual(w._hist_sub_mode, "rec")
+                self.assertEqual(len(w._card_widgets), 2)
+
+                # Click card with metrics and card without metrics
+                w._on_record_card_clicked("rec:1")
+                self.assertEqual(w.detail_panel.lbl_peak.text(), "2,500")
+                w._on_record_card_clicked("rec:2")
+                self.assertEqual(w.detail_panel.lbl_peak.text(), "-")
+
+                # Filter by status = 異常／多次切段
+                w.cmb_hist_status.setCurrentIndex(2)
+                self.assertEqual(len(w._card_widgets), 1)
+                w.cmb_hist_status.setCurrentIndex(0)
+
+                # Filter by search keyword
+                w.inp_hist_search.setText("成員甲")
+                self.assertEqual(len(w._card_widgets), 1)
+                w.inp_hist_search.setText("")
+
+                # Switch to 開播紀錄 subtab
+                w._switch_history_subtab(1)
+                self.assertEqual(w._hist_sub_mode, "sess")
+                self.assertEqual(len(w._card_widgets), 2)
+
+                # Filter by member in sess mode
+                idx_m2 = w.cmb_hist_member.findData("成員乙")
+                self.assertGreater(idx_m2, 0)
+                w.cmb_hist_member.setCurrentIndex(idx_m2)
+                self.assertEqual(len(w._card_widgets), 1)
+            finally:
+                w.quit_application()
+
+
 if __name__ == "__main__":
     unittest.main()

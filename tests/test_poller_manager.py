@@ -84,6 +84,7 @@ class PollerAndManagerTests(unittest.TestCase):
 
             hist = db.list_history(limit=1)[0]
             self.assertEqual(hist["reason"], "重啟時直播已結束")
+            self.assertEqual(hist["restart_count"], 1)
             self.assertAlmostEqual(hist["av_gap_seconds"], 0.3, places=2)
             self.assertTrue(hist["output_file"].endswith(".ts"))
 
@@ -130,6 +131,10 @@ class PollerAndManagerTests(unittest.TestCase):
 
         real_eof = "[in#0 @ 0x3] Error during demuxing: End of file\n"
         self.assertEqual(StreamRecorder._summarize_stderr_errors(real_eof, final_success=True), "EOF")
+
+        err_404 = "[in#0 @ 0x4] Error opening input: Server returned 404 Not Found\n"
+        self.assertEqual(StreamRecorder._summarize_stderr_errors(err_404, final_success=False), "HTTP 404")
+        self.assertEqual(StreamRecorder._summarize_stderr_errors(err_404, final_success=True), "")
 
     def test_worker_switches_back_from_flv_to_hls_on_stall_restart(self):
         from app.core.config import DEFAULT_RECORDER_CONFIG
@@ -211,6 +216,95 @@ class PollerAndManagerTests(unittest.TestCase):
             hist = db.list_history(limit=1)[0]
             self.assertEqual(hist["session_id"], "100Ylive1")
             self.assertEqual(hist["title"], "聊天")
+
+    def test_worker_open_fail_without_valid_file_marks_failure_and_empty_output(self):
+        from app.core.config import DEFAULT_RECORDER_CONFIG
+        from app.recorder.worker import StreamRecorder
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = RecorderDatabase(os.path.join(tmp, "recorder.db"))
+            live_info = StreamInfo(
+                uid="6709696",
+                is_live=True,
+                live_url="https://ex/6709696Y/playlist.m3u8",
+                flv_url="https://ex/6709696Y.flv",
+                session_id="6709696Ytest",
+                nickname="蔡喬茵",
+            )
+            cfg = dict(DEFAULT_RECORDER_CONFIG)
+            cfg["output_dir"] = "recordings"
+            cfg["fallback_output_dir"] = ""
+            cfg["fast_retry_delay_seconds"] = 0
+
+            finished = []
+            worker = StreamRecorder(
+                "6709696",
+                tmp,
+                cfg,
+                _FakeApi({"6709696": live_info}),
+                db,
+                initial_info=live_info,
+                on_finished=lambda u, res: finished.append((u, res)),
+            )
+
+            log_dir = os.path.join(tmp, "log")
+            os.makedirs(log_dir, exist_ok=True)
+            stderr_path = os.path.join(log_dir, "ffmpeg-stderr-6709696-test.log")
+
+            def _fake_seg(self_w, url, out_file, active_root):
+                os.makedirs(os.path.dirname(out_file), exist_ok=True)
+                with open(out_file, "wb"):
+                    pass
+                with open(stderr_path, "w", encoding="utf-8") as f:
+                    f.write("[in#0] Error opening input: Server returned 404 Not Found\n")
+                self_w.last_stderr_path = stderr_path
+                return False, 4, False, False, True, False
+
+            with patch.object(StreamRecorder, "_run_segment", _fake_seg), \
+                 patch("app.recorder.worker.probe_stream_url_alive", return_value=(False, "404")):
+                worker.run()
+
+            hist = db.list_history(limit=1)[0]
+            self.assertEqual(hist["success"], 0)
+            self.assertEqual(hist["failure_category"], "open_failed")
+            self.assertEqual(hist["output_file"], "")
+            self.assertEqual(hist["restart_count"], 1)
+            self.assertIn("HTTP 404", hist["error_summary"])
+
+            self.assertEqual(len(finished), 1)
+            res = finished[0][1]
+            self.assertFalse(res["success"])
+            self.assertEqual(res["output_file"], "")
+            self.assertIn("HTTP 404", res["error_summary"])
+            self.assertEqual(res["session_id"], "6709696Ytest")
+
+    def test_worker_does_not_increment_restart_count_when_live_ended(self):
+        from app.core.config import DEFAULT_RECORDER_CONFIG
+        from app.recorder.worker import StreamRecorder
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = RecorderDatabase(os.path.join(tmp, "recorder.db"))
+            live_info = StreamInfo(uid="6709696", is_live=True, live_url="https://ex/6709696Y.m3u8", nickname="蔡喬茵")
+            offline_info = StreamInfo(uid="6709696", is_live=False)
+            cfg = dict(DEFAULT_RECORDER_CONFIG)
+            cfg["output_dir"] = "recordings"
+            cfg["fallback_output_dir"] = ""
+            worker = StreamRecorder("6709696", tmp, cfg, _FakeApi({"6709696": offline_info}), db, initial_info=live_info)
+
+            def _fake_seg(self_w, url, out_file, active_root):
+                os.makedirs(os.path.dirname(out_file), exist_ok=True)
+                with open(out_file, "wb") as f:
+                    f.write(b"valid-ts")
+                return False, 60, True, False, False, False
+
+            with patch.object(StreamRecorder, "_run_segment", _fake_seg), \
+                 patch("app.recorder.worker.probe_av_durations_ffprobe", return_value=(60.2, 60.0, "ffprobe", "")):
+                worker.run()
+
+            hist = db.list_history(limit=1)[0]
+            self.assertEqual(hist["success"], 1)
+            self.assertEqual(hist["reason"], "重啟時直播已結束")
+            self.assertEqual(hist["restart_count"], 0)
 
 
 class HistoryUiSmokeTests(unittest.TestCase):

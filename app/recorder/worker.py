@@ -314,6 +314,13 @@ class StreamRecorder:
             notes.append("封包/解碼異常")
         if "failed to resolve hostname" in low:
             notes.append("DNS失敗")
+        if not final_success:
+            if "404 not found" in low:
+                notes.append("HTTP 404")
+            elif "403 forbidden" in low:
+                notes.append("HTTP 403")
+            elif "error opening input" in low or "server returned" in low:
+                notes.append("來源開啟失敗")
         return ", ".join(notes)
 
     def run(self):
@@ -386,18 +393,26 @@ class StreamRecorder:
                 if not (stalled or av_abort or open_failed):
                     break
 
-                self.restart_count += 1
-                if self.restart_count > self.cfg["max_stall_restarts"]:
-                    final_reason = "重啟次數超過上限"
-                    final_cat = "restart_limit"
+                # P1: check API live_status before incrementing restart_count or falling back
+                refreshed = self.api.get_live_info(self.uid)
+                has_valid_file = bool(
+                    self.last_valid_output_file
+                    and os.path.isfile(self.last_valid_output_file)
+                    and os.path.getsize(self.last_valid_output_file) > 0
+                )
+                if not refreshed.is_live:
+                    if has_valid_file:
+                        final_success = True
+                        final_reason = "重啟時直播已結束"
+                    else:
+                        final_success = False
+                        final_reason = "開播即結束或未錄得有效內容"
+                    final_cat = "live_ended"
                     break
 
-                # P1: check API live_status immediately before fallback
-                refreshed = self.api.get_live_info(self.uid)
-                if not refreshed.is_live:
-                    final_success = True
-                    final_reason = "重啟時直播已結束"
-                    final_cat = "live_ended"
+                if self.restart_count >= self.cfg["max_stall_restarts"]:
+                    final_reason = "重啟次數超過上限"
+                    final_cat = "restart_limit"
                     break
 
                 if open_failed:
@@ -426,9 +441,14 @@ class StreamRecorder:
                     if not found_alive:
                         open_fail_rounds += 1
                         if open_fail_rounds >= 2:
-                            final_success = True
-                            final_reason = "來源持續無法開啟（串流可能已結束）"
-                            final_cat = "live_ended"
+                            if has_valid_file:
+                                final_success = True
+                                final_reason = "來源持續無法開啟（串流可能已結束）"
+                                final_cat = "live_ended"
+                            else:
+                                final_success = False
+                                final_reason = "來源持續無法開啟（未錄得有效內容）"
+                                final_cat = "open_failed"
                             break
                         ladder = build_source_ladder(refreshed.live_url, refreshed.flv_url)
                         live_url = ladder[0][1] if ladder else refreshed.live_url
@@ -441,24 +461,33 @@ class StreamRecorder:
                         self._emit_log(f"** 備援切換回 HLS ({msg})")
                         live_url = hls_cand
 
+                next_restart = self.restart_count + 1
                 delay = get_retry_delay_seconds(
-                    self.restart_count,
+                    next_restart,
                     self.cfg["fast_retry_limit"],
                     self.cfg["fast_retry_delay_seconds"],
                     self.cfg["backoff_base_seconds"],
                     self.cfg["backoff_max_seconds"],
                 )
-                self._emit_log(f"** 等待 {delay}s 後重開新段 (#{self.restart_count})...")
+                self._emit_log(f"** 等待 {delay}s 後重開新段 (#{next_restart})...")
                 if self._stop_event.wait(delay):
                     final_success = True
                     final_reason = "使用者手動停止"
                     final_cat = "none"
                     break
+                self.restart_count = next_restart
         finally:
             cleanup_old_logs(os.path.join(self.base_dir, "log"))
             final_gap = self.last_av_gap
             err_summary = ""
-            target_file = self.last_valid_output_file or self.current_output_file
+            target_file = self.last_valid_output_file
+            if (
+                not target_file
+                and self.current_output_file
+                and os.path.isfile(self.current_output_file)
+                and os.path.getsize(self.current_output_file) > 0
+            ):
+                target_file = self.current_output_file
             target_stderr = self.last_valid_stderr_path or self.last_stderr_path
             if target_file and os.path.isfile(target_file) and os.path.getsize(target_file) > 0:
                 vd, ad, _, _ = probe_av_durations_ffprobe(self.base_dir, target_file)
@@ -497,6 +526,10 @@ class StreamRecorder:
                             "failure_category": final_cat,
                             "elapsed_seconds": total_elapsed,
                             "restart_count": self.restart_count,
+                            "output_file": target_file,
+                            "av_gap_seconds": final_gap,
+                            "error_summary": err_summary,
+                            "session_id": self.session_id,
                         },
                     )
                 except Exception:

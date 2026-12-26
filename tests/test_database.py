@@ -51,6 +51,9 @@ class DatabaseAndCoreTests(unittest.TestCase):
     def test_config_and_output_drive(self):
         cfg = normalize_recorder_config({"max_av_duration_gap_seconds": 0.1})
         self.assertEqual(cfg["max_av_duration_gap_seconds"], 0.5)
+        self.assertEqual(cfg["stall_check_after_seconds"], 12)
+        self.assertEqual(cfg["av_check_interval_seconds"], 5)
+        self.assertEqual(cfg["av_gap_consecutive_count"], 3)
         self.assertEqual(cfg["output_dir"], "recordings")
         self.assertTrue(output_drive(r"E:\LangLiveRecorder_Alpha7\a.ts").upper().startswith("E:"))
 
